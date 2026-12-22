@@ -1,0 +1,2 @@
+#!/bin/sh
+exec pwsh -NoProfile -File scripts/privacy.ps1 -Mode Staged

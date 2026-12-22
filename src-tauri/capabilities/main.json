@@ -1,0 +1,11 @@
+{
+  "identifier": "main-local",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-dispatch",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

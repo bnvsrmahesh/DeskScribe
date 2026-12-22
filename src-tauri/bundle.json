@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "target/release/worker.exe": "worker.exe",
+      "target/redist/*.dll": ""
+    },
+    "windows": {"nsis":{"compression":"none"}}
+  }
+}

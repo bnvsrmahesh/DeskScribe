@@ -1,0 +1,16 @@
+pub mod audio;
+pub mod devices;
+pub mod jobs;
+pub mod library;
+pub mod models;
+pub mod policy;
+pub mod queue;
+pub mod timeline;
+
+// Access to simple status/control values must remain available for stop and cleanup.
+// Database transactions take a separate, fallible lock.
+pub fn control_lock<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}

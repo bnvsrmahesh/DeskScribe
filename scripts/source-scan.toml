@@ -1,0 +1,10 @@
+# Only used for the working tree. The index, history and binary scans use the complete rules.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Local build caches and dependencies, scanned separately from distributable files"
+paths = [
+  '''^src-tauri[/\\]target[/\\]''',
+  '''^(\.superpowers|node_modules|\.git)[/\\]'''
+]
