@@ -16,6 +16,12 @@ pub struct Library {
     pub db: Mutex<Connection>,
 }
 
+pub(crate) struct JobChunk {
+    pub done: u64,
+    pub digest: Vec<u8>,
+    pub content: String,
+}
+
 pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!(
         "{}.partial",
@@ -130,7 +136,7 @@ impl Library {
         let tx = db.transaction()?;
         ensure!(
             tx.execute(
-                "UPDATE meetings SET state='failed',progress=0 WHERE id=? AND state='working'",
+                "UPDATE meetings SET state='failed' WHERE id=? AND state='working'",
                 [id]
             )? == 1
         );
@@ -157,6 +163,8 @@ impl Library {
  CREATE TABLE IF NOT EXISTS meetings(id INTEGER PRIMARY KEY AUTOINCREMENT,root TEXT NOT NULL,folder TEXT NOT NULL,started TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',duration INTEGER DEFAULT 0,state TEXT DEFAULT 'recording',progress INTEGER DEFAULT 0,warning TEXT DEFAULT '',UNIQUE(root,folder));
  CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY,meeting INTEGER REFERENCES meetings(id) ON DELETE CASCADE,content TEXT NOT NULL,edited INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS job_failures(meeting INTEGER PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,reason TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS job_chunks(meeting INTEGER REFERENCES meetings(id) ON DELETE CASCADE,done INTEGER NOT NULL,digest BLOB NOT NULL,content TEXT NOT NULL,PRIMARY KEY(meeting,done));
+ CREATE TRIGGER IF NOT EXISTS clear_job_chunks AFTER UPDATE OF state ON meetings WHEN NEW.state IN ('ready','archiving','archived','deleting') BEGIN DELETE FROM job_chunks WHERE meeting=NEW.id; END;
  CREATE TRIGGER IF NOT EXISTS clear_job_error AFTER UPDATE OF state ON meetings WHEN NEW.state!='failed' BEGIN DELETE FROM job_failures WHERE meeting=NEW.id; END;
  CREATE VIRTUAL TABLE IF NOT EXISTS searchable USING fts5(body);")?;
         Ok(Self {
@@ -298,7 +306,10 @@ impl Library {
         let ids = {
             let db = self.connection()?;
             db.execute(
-                "UPDATE meetings SET state='queued',progress=0 WHERE state='working'",
+                "UPDATE meetings SET state='queued',
+                 progress=CASE WHEN EXISTS(SELECT 1 FROM job_chunks WHERE meeting=meetings.id)
+                            THEN progress ELSE 0 END
+                 WHERE state='working'",
                 [],
             )?;
             let mut q =
@@ -331,9 +342,21 @@ impl Library {
         let query = query.trim();
         ensure!(query.len() <= 512);
         let db = self.connection()?;
-        let mut q=db.prepare("SELECT id,started,title,duration,state,progress,warning,EXISTS(SELECT 1 FROM versions WHERE meeting=meetings.id),coalesce((SELECT reason FROM job_failures WHERE meeting=meetings.id),'') FROM meetings WHERE ?1='' OR instr(lower(title),lower(?1)) OR id IN(SELECT rowid FROM searchable WHERE searchable MATCH ?2) ORDER BY id DESC")?;
+        let mut q=db.prepare("SELECT id,started,title,duration,state,progress,warning,
+            EXISTS(SELECT 1 FROM versions WHERE meeting=meetings.id),
+            coalesce((SELECT reason FROM job_failures WHERE meeting=meetings.id),''),
+            coalesce((SELECT max(done)/64 FROM job_chunks WHERE meeting=meetings.id),0)
+            FROM meetings WHERE ?1='' OR instr(lower(title),lower(?1)) OR id IN(SELECT rowid FROM searchable WHERE searchable MATCH ?2) ORDER BY id DESC")?;
         let pattern = format!("\"{}\"", query.replace('"', "\"\""));
-        let rows=q.query_map(params![query,pattern],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"started":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"duration":r.get::<_,i64>(3)?,"state":r.get::<_,String>(4)?,"progress":r.get::<_,i32>(5)?,"warning":r.get::<_,String>(6)?,"text":r.get::<_,bool>(7)?,"failure":r.get::<_,String>(8)?})))?;
+        let rows = q.query_map(params![query, pattern], |r| {
+            Ok(json!({
+                "id":r.get::<_,i64>(0)?, "started":r.get::<_,String>(1)?,
+                "title":r.get::<_,String>(2)?, "duration":r.get::<_,i64>(3)?,
+                "state":r.get::<_,String>(4)?, "progress":r.get::<_,i32>(5)?,
+                "warning":r.get::<_,String>(6)?, "text":r.get::<_,bool>(7)?,
+                "failure":r.get::<_,String>(8)?, "processedMs":r.get::<_,i64>(9)?
+            }))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
     pub fn rename(&self, id: i64, title: &str) -> Result<()> {
@@ -353,12 +376,56 @@ impl Library {
     }
     pub fn enqueue(&self, id: i64) -> Result<()> {
         ensure!(self.dir(id)?.join("Audio.wav").is_file());
-        ensure!(self.connection()?.execute("UPDATE meetings SET state='queued',progress=0 WHERE id=? AND state IN ('saved','ready','failed')",[id])?==1);
+        ensure!(self.connection()?.execute("UPDATE meetings SET state='queued',progress=CASE WHEN state='failed' THEN progress ELSE 0 END WHERE id=? AND state IN ('saved','ready','failed')",[id])?==1);
         Ok(())
     }
     pub fn claim(&self) -> Result<Option<i64>> {
         use rusqlite::OptionalExtension;
         Ok(self.connection()?.query_row("UPDATE meetings SET state='working' WHERE id=(SELECT id FROM meetings WHERE state='queued' ORDER BY id LIMIT 1) RETURNING id",[],|r|r.get(0)).optional()?)
+    }
+    pub(crate) fn requeue(&self, id: i64) -> Result<()> {
+        ensure!(
+            self.connection()?.execute(
+                "UPDATE meetings SET state='queued' WHERE id=? AND state='working'",
+                [id]
+            )? == 1
+        );
+        Ok(())
+    }
+    pub(crate) fn chunks(&self, id: i64) -> Result<Vec<JobChunk>> {
+        let db = self.connection()?;
+        let mut query =
+            db.prepare("SELECT done,digest,content FROM job_chunks WHERE meeting=? ORDER BY done")?;
+        let rows = query.query_map([id], |row| {
+            Ok(JobChunk {
+                done: u64::from(row.get::<_, u32>(0)?),
+                digest: row.get(1)?,
+                content: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub(crate) fn checkpoint(&self, id: i64, len: u64, chunk: Option<JobChunk>) -> Result<()> {
+        let mut db = self.connection()?;
+        let tx = db.transaction()?;
+        let done = if let Some(chunk) = chunk {
+            tx.execute(
+                "INSERT INTO job_chunks(meeting,done,digest,content) VALUES(?,?,?,?)",
+                params![id, i64::try_from(chunk.done)?, chunk.digest, chunk.content],
+            )?;
+            chunk.done
+        } else {
+            tx.execute("DELETE FROM job_chunks WHERE meeting=?", [id])?;
+            0
+        };
+        ensure!(
+            tx.execute(
+                "UPDATE meetings SET progress=? WHERE id=? AND state='working'",
+                params![i64::try_from(100 * done / len)?, id]
+            )? == 1
+        );
+        tx.commit()?;
+        Ok(())
     }
     pub fn segments(&self, id: i64, original: bool) -> Result<Value> {
         let sql = if original {

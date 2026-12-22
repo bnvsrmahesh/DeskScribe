@@ -14,6 +14,37 @@ use wasapi::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 pub type Sources = [String; 2];
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn windows_flag_is_not_proof_of_lost_packets() {
+        let mut clock = PacketClock::default();
+        assert_eq!(clock.packet(0, 0, 480, 48000, true), (0, None));
+        // Computer audio can be idle for seconds without any packet loss.
+        assert_eq!(
+            clock.packet(32000, 480, 480, 48000, true),
+            (32000, Some(Discontinuity::Unknown))
+        );
+        // A skipped 960 device frames at 48 kHz is a measured 20 ms.
+        assert_eq!(
+            clock.packet(32480, 1920, 480, 48000, true),
+            (32480, Some(Discontinuity::Missing(320)))
+        );
+        assert_eq!(clock.packet(32640, 2400, 480, 48000, false), (32640, None));
+    }
+    #[test]
+    fn full_queue_keeps_packet_without_restarting_stream() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let producer = thread::spawn(move || send_packet(&tx, 0, 160, vec![0.5; 480], 48000, None));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(Event::Samples(0, 160, _, 48000))
+        ));
+        assert!(producer.join().unwrap());
+    }
+}
+
 pub fn check_sources(shown: &Sources, actual: &Sources, single: bool) -> Result<()> {
     ensure!(
         shown == actual,
@@ -74,7 +105,68 @@ pub fn resolve(dev: &Value, settings: &Value) -> Sources {
 pub enum Event {
     Samples(usize, u64, Vec<f32>, u32),
     Health(usize, bool),
-    Gap(usize),
+    Gap(usize, u64, Discontinuity),
+}
+#[derive(Debug, PartialEq)]
+pub enum Discontinuity {
+    Unknown,
+    Missing(u64),
+}
+
+#[derive(Default)]
+struct PacketClock {
+    clock: Clock,
+    next: Option<u64>,
+}
+impl PacketClock {
+    fn packet(
+        &mut self,
+        stamp: u64,
+        index: u64,
+        n: u32,
+        rate: u32,
+        flagged: bool,
+    ) -> (u64, Option<Discontinuity>) {
+        let gap = self.next.filter(|_| flagged).map(|expected| {
+            self.clock = Clock::default();
+            let frames = index.saturating_sub(expected).saturating_mul(16000) / rate as u64;
+            if frames == 0 || frames > stamp {
+                Discontinuity::Unknown
+            } else {
+                Discontinuity::Missing(frames)
+            }
+        });
+        self.next = Some(index.saturating_add(n as u64));
+        (self.clock.start(stamp, index, rate), gap)
+    }
+}
+
+fn send_packet(
+    tx: &SyncSender<Event>,
+    ch: usize,
+    stamp: u64,
+    samples: Vec<f32>,
+    rate: u32,
+    gap: Option<Discontinuity>,
+) -> bool {
+    // A brief writer stall should backpressure this source, not discard the
+    // packet and tear down a healthy WASAPI stream. Dropping rx unblocks send.
+    if let Some(gap) = gap {
+        if tx.send(Event::Gap(ch, stamp, gap)).is_err() {
+            return false;
+        }
+    }
+    tx.send(Event::Samples(ch, stamp, samples, rate)).is_ok()
+}
+
+pub struct Stop {
+    pub session: Arc<AtomicBool>,
+    pub source: AtomicBool,
+}
+impl Stop {
+    pub fn stopped(&self) -> bool {
+        self.session.load(Ordering::Acquire) || self.source.load(Ordering::Acquire)
+    }
 }
 pub fn qpc() -> u64 {
     let (mut c, mut f) = (0, 0);
@@ -88,7 +180,7 @@ pub fn capture(
     ch: usize,
     id: String,
     send: SyncSender<Event>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     start: u64,
     offset: u64,
 ) {
@@ -96,13 +188,13 @@ pub fn capture(
         return;
     }
     let _ = initialize_mta();
-    while !stop.load(Ordering::Acquire) {
+    while !stop.stopped() {
         let _ = stream(ch, &id, &send, &stop, start, offset);
-        if stop.load(Ordering::Acquire) || send.send(Event::Health(ch, false)).is_err() {
+        if stop.stopped() || send.send(Event::Health(ch, false)).is_err() {
             break;
         }
         for _ in 0..20 {
-            if stop.load(Ordering::Acquire) {
+            if stop.stopped() {
                 return;
             }
             thread::sleep(Duration::from_millis(50))
@@ -113,7 +205,7 @@ fn stream(
     ch: usize,
     id: &str,
     tx: &SyncSender<Event>,
-    stop: &AtomicBool,
+    stop: &Stop,
     start: u64,
     offset: u64,
 ) -> Result<()> {
@@ -144,14 +236,13 @@ fn stream(
     )?;
     let cap = client.get_audiocaptureclient()?;
     let mut bytes = vec![0u8; client.get_buffer_size()? as usize * channels * 4];
-    if stop.load(Ordering::Acquire) {
+    if stop.stopped() {
         return Ok(());
     }
     client.start_stream()?;
     let _ = tx.send(Event::Health(ch, true));
-    let mut clock = Clock::default();
-    let mut first = true;
-    while !stop.load(Ordering::Acquire) {
+    let mut clock = PacketClock::default();
+    while !stop.stopped() {
         if cap.get_next_packet_size()?.unwrap_or(0) == 0 {
             thread::sleep(Duration::from_millis(4));
             continue;
@@ -169,10 +260,12 @@ fn stream(
         } else {
             b.timestamp
         };
-        let stamp = clock.start(
+        let (stamp, gap) = clock.packet(
             offset + time.saturating_sub(start) * 16 / 10000,
             b.index,
+            n,
             rate,
+            b.flags.data_discontinuity,
         );
         let samples = if b.flags.silent {
             vec![0.; n as usize]
@@ -188,15 +281,7 @@ fn stream(
                 })
                 .collect()
         };
-        if b.flags.data_discontinuity && !first {
-            let _ = tx.try_send(Event::Gap(ch));
-        }
-        first = false;
-        if tx
-            .try_send(Event::Samples(ch, stamp, samples, rate))
-            .is_err()
-        {
-            let _ = tx.send(Event::Gap(ch));
+        if !send_packet(tx, ch, stamp, samples, rate, gap) {
             break;
         }
     }

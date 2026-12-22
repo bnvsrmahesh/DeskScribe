@@ -1,4 +1,4 @@
-param([string]$Worker,[switch]$Prepare)
+param([string]$Worker,[switch]$Prepare,[string[]]$Models=@('base','small','medium','large-v3-turbo'),[switch]$Warm)
 $ErrorActionPreference='Stop'
 $folder=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MeetingAssistant\Temp\Evaluation'
 New-Item $folder -Type Directory -Force | Out-Null
@@ -33,7 +33,8 @@ $len=[BitConverter]::ToInt32($raw,$start-4)
 if($start -lt 12 -or $len -gt 960000){throw 'Invalid evaluation fixture'}
 $pcm=New-Object byte[] ($len*2)
 for($i=0;$i -lt $len;$i+=2){$pcm[2*$i]=$raw[$start+$i];$pcm[2*$i+1]=$raw[$start+$i+1]}
-foreach($id in 'small','medium','large-v3-turbo'){
+foreach($id in $Models){
+ if($id -notin 'base','small','medium','large-v3-turbo','large-v3-turbo-q5_0'){throw 'Unsupported evaluation model'}
  if(!(Test-Path (Join-Path $folder "ggml-$id.bin"))){Write-Output "Missing $id";continue}
  $p=[Diagnostics.Process]::new()
  $p.StartInfo.FileName=(Resolve-Path $Worker).Path
@@ -58,7 +59,16 @@ foreach($id in 'small','medium','large-v3-turbo'){
  $elapsed=$watch.Elapsed.TotalSeconds
  if(!$result.Result){throw "Inference failed for $id"}
  $segments=$result.Result | ConvertFrom-Json
+ $warmSeconds=$null
+ if($Warm){
+   $next=[Diagnostics.Stopwatch]::StartNew()
+   $pipe.Write([BitConverter]::GetBytes([int]$pcm.Length),0,4);$pipe.Write($pcm,0,$pcm.Length);$pipe.Flush()
+   $reply=$p.StandardOutput.ReadLine()
+   $warmSeconds=[math]::Round($next.Elapsed.TotalSeconds,2)
+   if(!$reply -or (($reply | ConvertFrom-Json)[0].ms -lt $len/32)){throw 'Warm pass failed'}
+ }
  $pipe.Write([BitConverter]::GetBytes(0),0,4);$pipe.Flush();$p.WaitForExit()
  if($p.ExitCode){throw "Failed $id"}
- [pscustomobject]@{model=$id;seconds=[math]::Round($elapsed,2);audioSeconds=[math]::Round($len/32000,2);wer=Get-Wer ($segments.text -join ' ');peakMiB=[math]::Round($peak/1MB);cpuPercent=[math]::Round(100*$cpu/$elapsed/[Environment]::ProcessorCount,1);silentChannelLines=@($segments | Where-Object source -eq 1).Count} | ConvertTo-Json -Compress
+ $backend=if($drain.Result -match 'using Vulkan[0-9]+ backend'){$Matches[0]}else{'CPU or unconfirmed'}
+ [pscustomobject]@{model=$id;backend=$backend;seconds=[math]::Round($elapsed,2);warmSeconds=$warmSeconds;audioSeconds=[math]::Round($len/32000,2);wer=Get-Wer ($segments.text -join ' ');peakMiB=[math]::Round($peak/1MB);cpuPercent=[math]::Round(100*$cpu/$elapsed/[Environment]::ProcessorCount,1);silentChannelLines=@($segments | Where-Object source -eq 1).Count} | ConvertTo-Json -Compress
 }

@@ -104,7 +104,7 @@ try {
   );
   await find("Home", "h1");
   console.log("PASS idle launch");
-  for (const view of ["History", "Models", "Settings", "Home"]) {
+  for (const view of ["History", "Audio files", "Models", "Settings", "Home"]) {
     await request((await find(view, "button")) + "/click", {});
     await find(view, "h1");
     console.log("PASS " + view);
@@ -204,7 +204,13 @@ try {
     const relative = day + "/12-00-00",
       folder = join(root, relative);
     mkdirSync(folder, { recursive: true });
-    writeFileSync(join(folder, "Audio.wav"), wav);
+    const chunk = 28 * 64000;
+    const extended = Buffer.alloc(wav.length + chunk);
+    wav.copy(extended);
+    wav.copy(extended, 44 + chunk, 44);
+    extended.writeUInt32LE(extended.length - 8, 4);
+    extended.writeUInt32LE(extended.length - 44, 40);
+    writeFileSync(join(folder, "Audio.wav"), extended);
     writeFileSync(join(folder, "Metadata.json"), '{"id":1}');
     linkSync(
       join(fixtures, "ggml-small.bin"),
@@ -246,11 +252,18 @@ try {
       relative,
       day + "T12:00:00+00:00",
       "Synthetic check",
-      Math.floor(length / 32),
+      28000 + Math.floor(length / 32),
     );
     const state = (id) =>
       db.prepare("SELECT state FROM meetings WHERE id=?").get(id).state;
     await until(() => state(1) === "working", "initial job");
+    await until(
+      () =>
+        db.prepare("SELECT done FROM job_chunks WHERE meeting=1").get()
+          ?.done === chunk,
+      "first checkpoint",
+      180,
+    );
     const interrupted = "2026-01-01/12-02-00";
     const repairFolder = join(root, interrupted);
     mkdirSync(repairFolder, { recursive: true });
@@ -269,6 +282,12 @@ try {
       "recording",
     );
     await restartApp();
+    assert.equal(
+      db
+        .prepare("SELECT min(done) AS done FROM job_chunks WHERE meeting=1")
+        .get().done,
+      chunk,
+    );
     await until(() => state(2) === "saved", "startup audio repair");
     assert.ok(readFileSync(join(repairFolder, "Audio.wav")).equals(wav));
     console.log(
@@ -281,6 +300,24 @@ try {
       await delay(1000);
     }
     const text = readFileSync(join(folder, "Transcript.txt"), "utf8");
+    const segments = JSON.parse(
+      readFileSync(join(folder, "Transcript.json"), "utf8"),
+    );
+    for (const t of [0, 28000]) {
+      assert.ok(
+        segments.some(
+          (s) => s.ms >= t && s.ms < t + 28000 && /database/i.test(s.text),
+        ),
+      );
+    }
+    assert.equal(
+      db.prepare("SELECT count(*) AS n FROM job_chunks WHERE meeting=1").get()
+        .n,
+      0,
+    );
+    console.log(
+      "PASS resumed real inference across restart at 28 s with both timestamp ranges and checkpoint cleanup",
+    );
     assert.match(text, /database/i);
     assert.match(text, /Me/);
     assert.doesNotMatch(text, /Remote Participants/);
@@ -463,6 +500,23 @@ try {
     assert.ok(readFileSync(repaired).equals(stereo));
     console.log(
       "PASS failed job retained audio, UI retry, two-channel speech and possible echo",
+    );
+    await click("Audio files");
+    await click("Delete audio");
+    await click("Cancel");
+    assert.ok(existsSync(repaired));
+    await click("Settings");
+    await evaluate(
+      `const s=Array.from(document.querySelectorAll('select')).find(x=>x.querySelector('option[value="30"]'));s.value='30';s.dispatchEvent(new Event('change',{bubbles:true}));`,
+    );
+    await click("Enable auto-delete");
+    await until(() => state(2) === "archived", "retention");
+    assert.ok(!existsSync(repaired));
+    assert.ok(existsSync(join(repairFolder, "Transcript.json")));
+    assert.equal(preferences().autoDelete, true);
+    assert.equal(preferences().confirmedIds, undefined);
+    console.log(
+      "PASS Audio files cancellation and confirmed immediate retention with transcript preserved",
     );
     db.close();
   }

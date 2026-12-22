@@ -28,7 +28,22 @@ afterEach(() => {
   cleanup();
   api.mockReset();
 });
-function open(overrides: Record<string, unknown> = {}, chosenRoot?: string) {
+test("GPU acceleration defaults to auto with a CPU override", async () => {
+  open({ gpuWorker: true });
+  fireEvent.click(await screen.findByText("Settings"));
+  const control = (await screen.findByRole("checkbox", {
+    name: "Use GPU when available",
+  })) as HTMLInputElement;
+  expect(control.checked).toBe(true);
+  fireEvent.click(control);
+  await screen.findByText("Preferences saved.");
+  expect(dispatched("save")[0].gpu).toBe(false);
+});
+function open(
+  overrides: Record<string, unknown> = {},
+  chosenRoot?: string,
+  settings = {},
+) {
   let root = "D:/Old";
   api.mockImplementation(async (_name, { action }) => {
     if (action === "root") {
@@ -58,16 +73,253 @@ function open(overrides: Record<string, unknown> = {}, chosenRoot?: string) {
       };
     if (action === "devices")
       return [
-        [{ id: "mic", name: "Mic", default: true }],
-        [{ id: "pc", name: "Output", default: true }],
+        [
+          { id: "mic", name: "Mic", default: true },
+          { id: "usb", name: "USB mic", default: false },
+        ],
+        [
+          { id: "pc", name: "Output", default: true },
+          { id: "bt", name: "Headset", default: false },
+        ],
       ];
-    if (action === "settings") return {};
+    if (action === "settings") return settings;
     if (action === "segments")
       return [{ ms: 0, speaker: "Me", text: "Synthetic phrase" }];
     return null;
   });
   render(<App />);
 }
+const dispatched = (action: string) =>
+  api.mock.calls.filter(([, p]) => p.action === action).map(([, p]) => p.args);
+const archivedCandidate = {
+  id: 41,
+  title: "Budget review",
+  started: "2025-06-20T13:15:05",
+  duration: 70000,
+  text: true,
+  state: "ready",
+  progress: 100,
+  audioBytes: 4500000,
+};
+const queued = {
+  ...archivedCandidate,
+  id: 51,
+  title: "Staff meeting",
+  state: "queued",
+  text: false,
+  progress: 40,
+  processedMs: 28000,
+};
+
+test("Audio files lists available files and deletes only confirmed completed audio", async () => {
+  open({
+    items: [
+      archivedCandidate,
+      queued,
+      {
+        ...archivedCandidate,
+        id: 52,
+        title: "Missing audio",
+        audioBytes: undefined,
+      },
+    ],
+  });
+  fireEvent.click(screen.getByText("Audio files"));
+  await screen.findByText("Budget review");
+  expect(dispatched("snapshot").at(-1)).toMatchObject({ audioFiles: true });
+  expect(screen.getByText("Staff meeting")).toBeTruthy();
+  expect(screen.queryByText("Missing audio")).toBeNull();
+  expect(screen.getByText(/9.0 MB/)).toBeTruthy();
+  expect(screen.getAllByRole("button", { name: /Delete audio/i })).toHaveLength(
+    1,
+  );
+  const remove = screen.getByRole("button", {
+    name: "Delete audio for Budget review",
+  });
+  fireEvent.click(remove);
+  expect(screen.getByRole("dialog").textContent).toMatch(/transcript stays/i);
+  fireEvent.click(screen.getByText("Cancel"));
+  expect(dispatched("delete")).toHaveLength(0);
+  fireEvent.click(remove);
+  fireEvent.click(screen.getByText("Delete"));
+  expect(dispatched("delete")).toEqual([
+    { id: 41, audioOnly: true, confirmed: true },
+  ]);
+  await screen.findByText(/audio deleted/i);
+  expect(screen.queryByText("Budget review")).toBeNull();
+  expect(screen.getByRole("heading", { name: "Audio files" })).toBeTruthy();
+});
+
+test("legacy reviews stay non-destructive until an ongoing policy and the previewed files are confirmed", async () => {
+  open({}, undefined, { retention: 30 });
+  const dispatch = api.getMockImplementation()!;
+  api.mockImplementation((cmd, p) =>
+    p.action === "retention_preview"
+      ? Promise.resolve([archivedCandidate])
+      : dispatch(cmd, p),
+  );
+  await screen.findByText("Sample");
+  fireEvent.click(screen.getByText("Settings"));
+  const select = screen.getByRole("combobox", {
+    name: "Audio retention",
+  }) as HTMLSelectElement;
+  expect(select.selectedOptions[0].textContent).toMatch(/review/i);
+  fireEvent.change(select, { target: { value: "30" } });
+  await screen.findByText("Enable auto-delete");
+  const dialog = screen.getByRole("dialog");
+  expect(dispatched("retention_preview")).toEqual([{ days: 30 }]);
+  expect(dialog.textContent).toContain("Budget review");
+  expect(dialog.textContent).toContain("4.5 MB");
+  expect(dialog.textContent).toMatch(/future/i);
+  fireEvent.click(screen.getByText("Cancel"));
+  expect(dispatched("save")).toHaveLength(0);
+  expect(select.selectedOptions[0].textContent).toMatch(/review/i);
+  fireEvent.change(select, { target: { value: "90" } });
+  fireEvent.click(await screen.findByText("Enable auto-delete"));
+  await screen.findByText("Preferences saved.");
+  expect(dispatched("save")[0]).toMatchObject({
+    retention: 90,
+    autoDelete: true,
+    confirmedIds: [41],
+  });
+  expect(select.value).toBe("90");
+  fireEvent.change(select, { target: { value: "0" } });
+  await waitFor(() => expect(select.value).toBe("0"));
+  expect(dispatched("save")[1]).toMatchObject({
+    retention: 0,
+    autoDelete: false,
+  });
+  expect(dispatched("save")[1]).not.toHaveProperty("confirmedIds");
+});
+
+test("even an empty preview requires consent and a stale preview error leaves retention unchanged", async () => {
+  open();
+  const dispatch = api.getMockImplementation()!;
+  api.mockImplementation((cmd, p) => {
+    if (p.action === "retention_preview") return Promise.resolve([]);
+    if (p.action === "save")
+      return Promise.reject(
+        "Audio files changed. Review the retention preview again.",
+      );
+    return dispatch(cmd, p);
+  });
+  await screen.findByText("Sample");
+  fireEvent.click(screen.getByText("Settings"));
+  const select = screen.getByRole("combobox", {
+    name: "Audio retention",
+  }) as HTMLSelectElement;
+  fireEvent.change(select, { target: { value: "180" } });
+  await screen.findByText(/No files qualify/i);
+  expect(dispatched("save")).toHaveLength(0);
+  fireEvent.click(screen.getByText("Enable auto-delete"));
+  await screen.findByText(/Audio files changed/i);
+  expect(dispatched("save")[0]).toMatchObject({
+    retention: 180,
+    autoDelete: true,
+    confirmedIds: [],
+  });
+  expect(select.value).toBe("0");
+});
+
+test("waiting jobs show checkpoint time and percent until recording ends or concurrent transcription is enabled", async () => {
+  open({
+    items: [queued],
+    status: { mode: "recording", ms: 3000, levels: [0, 0], warning: "" },
+    models: [{ id: "small", installed: true, size: 100, bytes: 0 }],
+  });
+  await screen.findByText("Pause");
+  fireEvent.click(screen.getByText("Queue"));
+  expect(screen.getByText(/waiting for recording/i)).toBeTruthy();
+  expect(screen.getByText(/Resumes at 00:00:28/)).toBeTruthy();
+  expect((screen.getByRole("progressbar") as HTMLProgressElement).value).toBe(
+    40,
+  );
+  fireEvent.click(screen.getByText("Settings"));
+  const setting = screen.getByRole("checkbox", {
+    name: "Transcribe while recording",
+  }) as HTMLInputElement;
+  expect(setting.checked).toBe(false);
+  fireEvent.click(setting);
+  await screen.findByText("Preferences saved.");
+  expect(dispatched("save")[0].background).toBe(true);
+  fireEvent.click(screen.getByText("Queue"));
+  expect(screen.queryByText(/waiting for recording/i)).toBeNull();
+  expect(screen.getByText(/while recording/i)).toBeTruthy();
+});
+
+test("AI model setup preview is inactive and accepts no credentials", async () => {
+  open();
+  await screen.findByText("Sample");
+  fireEvent.click(screen.getByText("Models"));
+  const preview = screen.getByRole("region", { name: "AI model setup" });
+  expect(preview.textContent).toMatch(/preview/i);
+  expect(preview.querySelectorAll("select:disabled")).toHaveLength(2);
+  expect(preview.querySelector("input,textarea,button:enabled")).toBeNull();
+  expect(dispatched("save")).toHaveLength(0);
+});
+
+test.each([
+  ["recording", "Home", "Microphone", 0, "usb", "mic", "Mic"],
+  ["paused", "Settings", "Computer audio", 1, "pc", "bt", "Headset"],
+] as const)(
+  "switching one source while %s requires confirmation and preserves preferences",
+  async (mode, page, label, channel, current, device, name) => {
+    open({
+      status: {
+        mode,
+        ms: 1000,
+        levels: [0, 0],
+        warning: "",
+        sources: ["usb", "pc"],
+      },
+    });
+    await screen.findByText(/Stop and save/);
+    if (page === "Settings") fireEvent.click(screen.getByText(page));
+    const select = screen.getByRole("combobox", {
+      name: label,
+    }) as HTMLSelectElement;
+    expect(select.value).toBe(current);
+    expect(select.disabled).toBe(false);
+    fireEvent.click(screen.getByText("Refresh devices"));
+    expect(dispatched("devices")).toHaveLength(2);
+    expect(dispatched("switch")).toHaveLength(0);
+    fireEvent.change(select, { target: { value: device } });
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toContain(name);
+    expect(dialog.textContent).toMatch(/other apps/i);
+    fireEvent.click(screen.getByText("Cancel"));
+    expect(select.value).toBe(current);
+    expect(dispatched("switch")).toHaveLength(0);
+    fireEvent.change(select, { target: { value: device } });
+    fireEvent.click(screen.getByRole("button", { name: "Switch source" }));
+    expect(dispatched("switch")).toEqual([
+      { channel, device, confirmed: true },
+    ]);
+    expect(dispatched("save")).toHaveLength(0);
+  },
+);
+
+test("a missing second track stays off until a device is confirmed", async () => {
+  open({
+    status: {
+      mode: "recording",
+      ms: 1000,
+      levels: [0, 0],
+      warning: "",
+      sources: ["mic", null],
+    },
+  });
+  await screen.findByText("Pause");
+  const select = screen.getByRole("combobox", {
+    name: "Computer audio",
+  }) as HTMLSelectElement;
+  expect(select.selectedOptions[0].textContent).toMatch(/off/i);
+  fireEvent.change(select, { target: { value: "pc" } });
+  fireEvent.click(screen.getByRole("button", { name: "Switch source" }));
+  expect(dispatched("switch")).toEqual([
+    { channel: 1, device: "pc", confirmed: true },
+  ]);
+});
 test("changing the root immediately updates Settings and Queue without moving existing meetings", async () => {
   open({}, "D:/New");
   fireEvent.click(await screen.findByText("Settings"));
@@ -146,6 +398,21 @@ test("failed queue row shows a safe reason", async () => {
   });
   fireEvent.click(await screen.findByText("Queue"));
   expect(await screen.findByText("Audio format is invalid.")).toBeTruthy();
+});
+test("Base is a selectable CPU option and Small remains the default", async () => {
+  open({
+    models: ["small", "base"].map((id) => ({
+      id,
+      installed: true,
+      size: 100,
+      bytes: 0,
+    })),
+  });
+  fireEvent.click(screen.getByText("Models"));
+  await screen.findByText(/Small is selected/);
+  fireEvent.click(screen.getByRole("button", { name: "Use model Base" }));
+  await screen.findByText(/Base is selected/);
+  expect(dispatched("save")[0].model).toBe("base");
 });
 test("model switching names the model and explains queue behavior", async () => {
   open({

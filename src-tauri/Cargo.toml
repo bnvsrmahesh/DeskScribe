@@ -1,6 +1,6 @@
 [package]
 name = "meeting-assistant"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 default-run = "meeting-assistant"
 
@@ -38,6 +38,7 @@ debug = 0
 [features]
 default = ["inference"]
 inference = ["dep:whisper-rs"]
+gpu = ["inference", "whisper-rs/vulkan", "whisper-rs/raw-api"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [[bin]]

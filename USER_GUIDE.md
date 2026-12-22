@@ -21,7 +21,9 @@ Click **Start recording** deliberately. Minimize normally. The clock counts save
 
 Closing the window does not prevent Windows from locking, sleeping or shutting down. A lock pauses capture and requires a deliberate resume. Low storage, loss of both devices or a power event may interrupt the session. A new warning can bring the window back into view.
 
-After a device loss, check the warning. The working track continues. Reconnect the same device. If both fail, check connections before resuming. If changing devices, save and begin a new recording. Do not assume a silent meter means the meeting is silent.
+If one source disconnects, the other keeps recording. Reconnect the device or use **Refresh devices**, choose a microphone or computer output and confirm **Switch source**. A live switch keeps the old device until the replacement starts. A paused switch takes effect on resume. Check the meter after switching. This selection applies to this recording only. Changing the output here does not redirect the meeting app's sound.
+
+A gap warning identifies the source, time and estimated missing duration in milliseconds when measurable. A Windows discontinuity without confirmed loss may occur during silence. Check playback around the marked time. The app cannot reconstruct missing words.
 
 | Default shortcut | Action |
 |---|---|
@@ -39,7 +41,11 @@ On Home under **Today’s recordings**, choose **Open recording** to play the au
 
 ## Review and share
 
-Use **Queue** to see progress or retry. Jobs wait for an installed model. Starting a recording can interrupt recognition and require a fresh pass. In **History**, expand a date, search by word or title, and click a meeting. Use the audio player or select a timestamp. “Me” means microphone and “Remote Participants” means computer output. These labels do not identify people.
+Use **Queue** to see progress or retry. Jobs wait for an installed model. By default a new recording pauses transcription. Stop recording to resume automatically at the last complete 28-second chunk. The unfinished chunk is processed again. Changing the language, model or source file can invalidate saved work. Enable **Settings → Transcribe while recording** only if capture stays reliable under load.
+
+**Settings → Use GPU when available** tries local Vulkan acceleration for new jobs when the GPU worker and driver are present. If the worker fails, processing retries on the CPU. Turn it off to force CPU processing. The Queue shows the worker in use. Base is a lighter model option for CPU machines. The separate **AI model setup** preview is inactive and sends nothing.
+
+In **History**, expand a date, search by word or title, and click a meeting. Use the audio player or select a timestamp. “Me” means microphone and “Remote Participants” means computer output. These labels do not identify people.
 
 Use **Edit transcript** to correct text or source labels. Save corrections, or show the original. Export to a new TXT or Markdown filename in a private folder. Copy only content you are allowed to share. **Copy for ChatGPT** shows the exact prompt and selected text, or the whole transcript if nothing is selected. Cancel to leave the clipboard alone. Confirm to copy and paste manually. No automatic submission occurs. Other applications can read clipboard contents.
 
@@ -47,7 +53,9 @@ Use **Edit transcript** to correct text or source labels. Save corrections, or s
 
 Audio uses about 230 MB per hour. Change the destination for future recordings under **Settings → Change folder**. In **Queue**, **Open recording folder** opens the current destination. **Meeting folder** next to a meeting opens its original dated subfolder. Existing files stay in place. Keep older locations accessible.
 
-Removing audio prevents playback and retranscription. Deleting a meeting removes its managed files and history. Keep any required copies securely before deleting. External exports remain separate.
+In **Audio files**, choose **Delete audio** for a completed meeting to keep the transcript and remove its WAV. Playback and retranscription then become unavailable. Deleting a whole meeting also removes its managed files and history. External exports remain separate.
+
+**Settings → Audio retention** defaults to keeping audio. Old review reminders stay manual. Choose 30, 90 or 180 days to preview eligible recordings. Confirming permanently deletes available completed audio that old, including in earlier recording folders. Age is measured from the recording start. The app checks again at startup and about once a minute while idle. Pending or failed jobs stay protected. An old recording can qualify as soon as its transcript completes. Choose **Keep forever** to stop future automatic cleanup.
 
 After an interruption, reopen the app and check History. Review repaired audio before requesting transcription. If disk space is low, free space on both the recording and application drives. Preserve any partial files if repair fails. An interrupted, confirmed deletion will be retried on startup when the folder is accessible. The transcript stays editable after **Remove audio**.
 

@@ -291,6 +291,35 @@ section {
   background: var(--wash);
   color: var(--blue);
 }
+.badge.protected {
+  color: var(--dim);
+  background: var(--page);
+}
+.badge.protected::before {
+  display: none;
+}
+.storage-summary {
+  background: linear-gradient(110deg, var(--wash), var(--bg));
+  font-variant-numeric: tabular-nums;
+}
+.storage-summary h2 {
+  margin-bottom: 4px;
+}
+.ai-preview svg {
+  color: var(--blue);
+}
+.ai-preview p {
+  font-size: 14px;
+  margin: 10px 0 18px;
+}
+.ai-preview select {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+  color: var(--dim);
+  background: var(--page);
+  cursor: not-allowed;
+}
 .primary,
 .record {
   background: #4050cc;
@@ -325,6 +354,9 @@ section {
   font-weight: 600;
   font-size: 15px;
   text-overflow: ellipsis;
+}
+.device select:enabled {
+  cursor: pointer;
 }
 .meter {
   height: 7px;
@@ -466,7 +498,8 @@ progress {
   }
   nav button {
     width: auto;
-    padding: 9px 12px;
+    padding: 9px;
+    gap: 7px;
     margin: 0;
   }
   .brand,

@@ -1,5 +1,36 @@
 use meeting_assistant::timeline::*;
 #[test]
+fn delayed_writer_keeps_both_tracks_for_a_short_backlog() {
+    let mut t = Timeline::default();
+    // 250 ten-millisecond packets from each source fit in their input queues.
+    for tick in 0..250 {
+        t.push(0, tick * 160, &[0.5; 480], 48000);
+        t.push(1, tick * 160, &[-0.5; 441], 44100);
+    }
+    let pcm = t.drain(40000);
+    assert!(pcm.chunks_exact(2).all(|frame| frame == [16383, -16383]));
+}
+#[test]
+fn packets_clipped_by_writer_limits_report_only_missing_frames() {
+    let mut t = Timeline::default();
+    t.drain(80);
+    assert_eq!(t.push(0, 40, &[1.; 480], 48000), Some((40, 40)));
+    assert_eq!(
+        t.push(1, 1_000_000, &[1.; 441], 44100),
+        Some((1_000_000, 160))
+    );
+    assert_eq!(t.drain(120), [32767, 0].repeat(120));
+}
+#[test]
+fn switch_clears_only_old_source_after_handoff() {
+    let mut t = Timeline::default();
+    t.push(0, 0, &[1.; 4], 16000);
+    t.push(1, 0, &[-1.; 4], 16000);
+    t.drain(1);
+    t.clear_source_from(0, 2);
+    assert_eq!(t.drain(3), [32767, -32767, 0, -32767, 0, -32767]);
+}
+#[test]
 fn accelerated_two_hour_wav_writes_every_frame_and_repairs_header() {
     use std::io::{Read, Seek, SeekFrom, Write};
     let temp = tempfile::tempdir().unwrap();

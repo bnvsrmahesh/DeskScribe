@@ -11,6 +11,50 @@ fn main() {
         std::process::exit(1)
     }
 }
+
+#[cfg(feature = "gpu")]
+fn select_adapter() -> Result<i32> {
+    use whisper_rs::whisper_rs_sys::{
+        ggml_backend_vk_get_device_count, ggml_backend_vk_get_device_description,
+    };
+    // SAFETY: the Vulkan backend provides the count, and the output array is
+    // writable for the advertised byte count. Keep adapter names out of logs.
+    let count = unsafe { ggml_backend_vk_get_device_count() };
+    ensure!(count > 0);
+    for index in 0..count {
+        let mut name = [0u8; 256];
+        unsafe {
+            ggml_backend_vk_get_device_description(index, name.as_mut_ptr().cast(), name.len())
+        };
+        if String::from_utf8_lossy(&name)
+            .to_ascii_lowercase()
+            .contains("nvidia")
+        {
+            return Ok(index);
+        }
+    }
+    Ok(0)
+}
+fn initial_offset(config: &Value) -> u64 {
+    config["offsetMs"].as_u64().unwrap_or(0)
+}
+
+fn timed_segment(
+    channel: u8,
+    offset: u64,
+    duration: u64,
+    start: i64,
+    end: i64,
+    text: &str,
+) -> Option<Value> {
+    let start = start.max(0) as u64 * 10;
+    if text.trim().is_empty() || start >= duration {
+        return None;
+    }
+    let end = (end.max(0) as u64 * 10).clamp(start, duration);
+    Some(segment(channel, offset + start, offset + end, text))
+}
+
 fn run() -> Result<()> {
     let mut input = io::stdin().lock();
     let mut line = String::new();
@@ -20,11 +64,13 @@ fn run() -> Result<()> {
     let file = PathBuf::from(config["models"].as_str().unwrap_or("")).join(m.file());
     ensure!(verify(&file, &m)?);
     let mut cp = WhisperContextParameters::default();
-    cp.use_gpu(false);
+    cp.use_gpu(cfg!(feature = "gpu"));
+    #[cfg(feature = "gpu")]
+    cp.gpu_device(select_adapter()?);
     let engine = WhisperContext::new_with_params(file.to_str().unwrap(), cp)?;
     let mut state = engine.create_state()?;
     let lang = config["language"].as_str().unwrap_or("en");
-    let mut offset = 0u64;
+    let mut offset = initial_offset(&config);
     loop {
         let mut size = [0; 4];
         input.read_exact(&mut size)?;
@@ -56,15 +102,14 @@ fn run() -> Result<()> {
             state.full(p, &data)?;
             for s in state.as_iter() {
                 let t = s.to_str_lossy()?;
-                let start = s.start_timestamp().max(0) as u64 * 10;
-                if !t.trim().is_empty() && start < len as u64 / 64 {
-                    out.push(segment(
-                        ch as u8,
-                        offset + start,
-                        offset + (s.end_timestamp().max(0) as u64 * 10).min(len as u64 / 64),
-                        &t,
-                    ))
-                }
+                out.extend(timed_segment(
+                    ch as u8,
+                    offset,
+                    len as u64 / 64,
+                    s.start_timestamp(),
+                    s.end_timestamp(),
+                    &t,
+                ));
             }
         }
         merge(&mut out);
@@ -73,4 +118,21 @@ fn run() -> Result<()> {
         offset += len as u64 / 64;
     }
     Ok(())
+}
+
+#[test]
+fn resumed_worker_offsets_and_clips_both_channel_timestamps() {
+    let config = json!({"offsetMs":56000});
+    let mut offset = initial_offset(&config);
+    assert_eq!(
+        timed_segment(1, offset, 1000, 37, 130, "remote"),
+        Some(segment(1, 56370, 57000, "remote"))
+    );
+    offset += 1000;
+    assert_eq!(
+        timed_segment(0, offset, 1000, 0, 55, "local"),
+        Some(segment(0, 57000, 57550, "local"))
+    );
+    assert_eq!(initial_offset(&json!({})), 0);
+    assert_eq!(timed_segment(0, offset, 1000, 101, 110, "padding"), None);
 }

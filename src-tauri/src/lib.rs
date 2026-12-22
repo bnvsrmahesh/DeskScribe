@@ -5,6 +5,7 @@ pub mod library;
 pub mod models;
 pub mod policy;
 pub mod queue;
+pub mod retention;
 pub mod timeline;
 
 // Access to simple status/control values must remain available for stop and cleanup.

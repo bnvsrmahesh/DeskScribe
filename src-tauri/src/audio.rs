@@ -1,5 +1,5 @@
 use crate::{
-    devices::{self, Event, Sources},
+    devices::{self, Discontinuity, Event, Sources, Stop},
     library::{Library, repair},
     timeline::{Timeline, cutoff, header, ready},
 };
@@ -12,7 +12,7 @@ mod tests {
         ch: usize,
         _id: String,
         tx: mpsc::SyncSender<Event>,
-        stop: Arc<AtomicBool>,
+        stop: Arc<Stop>,
         _start: u64,
         offset: u64,
     ) {
@@ -20,7 +20,7 @@ mod tests {
             return;
         }
         let mut n = 0;
-        while !stop.load(SeqCst) {
+        while !stop.stopped() {
             if ch == 0 && n == 4 {
                 let _ = tx.send(Event::Health(ch, false));
                 break;
@@ -157,6 +157,11 @@ mod tests {
                 .unwrap()
                 .contains("Microphone disconnected")
         );
+        // Both intervals close at a pause/stop, excluding time spent paused.
+        assert_eq!(
+            row["warning"].as_str().unwrap().matches("ms gap").count(),
+            2
+        );
         let wav = std::fs::read(db.dir(id).unwrap().join("Audio.wav")).unwrap();
         assert_eq!(&wav[..44], &header((wav.len() - 44) as u32));
         let tail = &wav[44 + 6400..];
@@ -165,6 +170,122 @@ mod tests {
                 .any(|frame| frame[..2] == [0, 0] && frame[2..] != [0, 0])
         );
         assert_eq!(status.lock().unwrap().ms, (wav.len() - 44) as u64 / 64);
+    }
+    #[test]
+    fn switch_preserves_peer_and_rejects_failed_replacements() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Library::open(temp.path().into()).unwrap());
+        let id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+        let mut recorder = Recorder::default();
+        assert!(recorder.switch(0, "second".into()).is_err());
+        recorder
+            .launch(
+                db.clone(),
+                Some(id),
+                ["first".into(), "peer".into()],
+                |ch, name, tx, stop, _, offset| {
+                    if tx.send(Event::Health(ch, name != "unavailable")).is_err()
+                        || name == "unavailable"
+                    {
+                        return;
+                    }
+                    let sample = match name.as_str() {
+                        "peer" => -1.,
+                        "second" => 1.,
+                        _ => 0.5,
+                    };
+                    // Preload both tracks so assertions do not depend on host timer resolution.
+                    let _ = tx.send(Event::Samples(ch, offset, vec![sample; 16000], 16000));
+                    while !stop.stopped() {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                },
+            )
+            .unwrap();
+        let until = |ready: fn(Status) -> bool| {
+            let begin = Instant::now();
+            while !ready(recorder.snapshot()) {
+                assert!(begin.elapsed() < Duration::from_secs(4));
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(|s| s.mode == "recording" && s.ms > 100);
+        assert!(recorder.switch(2, "invalid".into()).is_err());
+        assert!(recorder.switch(0, "".into()).is_err());
+        recorder.switch(0, "unavailable".into()).unwrap();
+        until(|s| s.warning.contains("Microphone"));
+        assert_eq!(recorder.snapshot().sources[0].as_deref(), Some("first"));
+        assert_eq!(recorder.snapshot().live, [true, true]);
+        recorder.switch(0, "second".into()).unwrap();
+        until(|s| s.sources[0].as_deref() == Some("second"));
+        assert_eq!(recorder.snapshot().sources[1].as_deref(), Some("peer"));
+        recorder.control(Command::Pause).unwrap();
+        wait(&recorder.status, "paused");
+        let at = recorder.snapshot().ms;
+        recorder.switch(0, "first".into()).unwrap();
+        until(|s| s.sources[0].as_deref() == Some("first"));
+        assert_eq!(recorder.snapshot().ms, at);
+        assert_eq!(recorder.snapshot().live, [false; 2]);
+        recorder.control(Command::Resume).unwrap();
+        until(|s| s.mode == "recording" && s.levels[0] > 0. && s.levels[0] < 1.);
+        recorder.control(Command::Stop).unwrap();
+        wait(&recorder.status, "");
+        let wav = std::fs::read(db.dir(id).unwrap().join("Audio.wav")).unwrap();
+        let frames: Vec<_> = wav[44..]
+            .chunks_exact(4)
+            .map(|f| {
+                (
+                    i16::from_le_bytes([f[0], f[1]]),
+                    i16::from_le_bytes([f[2], f[3]]),
+                )
+            })
+            .collect();
+        assert!(frames.contains(&(16383, -32767)));
+        assert!(frames.contains(&(32767, -32767)));
+        let rows = db.list("").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["warning"], "");
+    }
+    #[test]
+    fn failed_resume_keeps_pause_time_and_allows_another_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Library::open(temp.path().into()).unwrap());
+        let id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+        let mut recorder = Recorder::default();
+        recorder
+            .launch(
+                db.clone(),
+                Some(id),
+                ["".into(), "ok".into()],
+                |ch, id, tx, stop, start, offset| {
+                    if id == "unavailable" {
+                        let _ = tx.send(Event::Health(ch, false));
+                    } else if !id.is_empty() {
+                        generated(ch, id, tx, stop, start, offset)
+                    }
+                },
+            )
+            .unwrap();
+        wait(&recorder.status, "recording");
+        recorder.control(Command::Pause).unwrap();
+        wait(&recorder.status, "paused");
+        let paused = recorder.snapshot().ms;
+        recorder.switch(1, "unavailable".into()).unwrap();
+        recorder.control(Command::Resume).unwrap();
+        let begin = Instant::now();
+        while recorder.snapshot().warning.is_empty() {
+            assert!(begin.elapsed() < Duration::from_secs(4));
+            thread::sleep(Duration::from_millis(5));
+        }
+        wait(&recorder.status, "paused");
+        assert_eq!(recorder.snapshot().ms, paused);
+        recorder.switch(1, "ok".into()).unwrap();
+        recorder.control(Command::Resume).unwrap();
+        wait(&recorder.status, "recording");
+        assert!(recorder.snapshot().warning.is_empty());
+        recorder.control(Command::Stop).unwrap();
+        wait(&recorder.status, "");
+        assert_eq!(db.list("").unwrap().len(), 1);
     }
     #[test]
     fn storage_thresholds_protect_partial_audio() {
@@ -191,9 +312,11 @@ pub struct Status {
     pub levels: [f32; 2],
     pub warning: String,
     pub live: [bool; 2],
+    pub sources: [Option<String>; 2],
     pub id: Option<i64>,
 }
 pub enum Command {
+    Switch(usize, String),
     Pause,
     Resume,
     Stop,
@@ -214,7 +337,16 @@ impl Recorder {
     }
     pub fn control(&self, cmd: Command) -> Result<()> {
         let timestamp = devices::qpc();
-        if !matches!(cmd, Command::Resume) {
+        if let Command::Switch(channel, id) = &cmd {
+            ensure!(
+                *channel < 2 && !id.trim().is_empty(),
+                crate::policy::notice("Choose an available audio device.")
+            );
+            ensure!(
+                matches!(self.snapshot().mode.as_str(), "paused" | "recording"),
+                crate::policy::notice("Only a recording or paused meeting can change devices.")
+            );
+        } else if !matches!(cmd, Command::Resume) {
             self.halt.store(true, SeqCst);
         }
         self.control
@@ -222,6 +354,9 @@ impl Recorder {
             .ok_or_else(|| anyhow::anyhow!("Idle"))?
             .send((cmd, timestamp))
             .map_err(|_| anyhow::anyhow!("Recording ended"))
+    }
+    pub fn switch(&self, channel: usize, id: String) -> Result<()> {
+        self.control(Command::Switch(channel, id))
     }
     pub fn start(&mut self, db: Arc<Library>, ids: Sources, test: bool) -> Result<()> {
         ensure!(!self.active());
@@ -254,6 +389,7 @@ impl Recorder {
         let status = self.status.clone();
         *crate::control_lock(&status) = Status {
             mode: "starting".into(),
+            sources: ids.clone().map(|id| (!id.is_empty()).then_some(id)),
             id,
             ..Default::default()
         };
@@ -267,6 +403,7 @@ impl Recorder {
             let mut s = crate::control_lock(&status);
             s.mode.clear();
             s.live = [false; 2];
+            s.sources = [None, None];
             s.levels = [0.; 2];
             s.id=None;
             if failed {
@@ -286,29 +423,66 @@ impl Recorder {
         Ok(())
     }
 }
-struct Inputs {
-    stop: Arc<AtomicBool>,
-    threads: Vec<thread::JoinHandle<()>>,
+struct Input {
+    stop: Arc<Stop>,
+    thread: Option<thread::JoinHandle<()>>,
     rx: Receiver<Event>,
 }
-impl Drop for Inputs {
+impl Input {
+    fn open(
+        capture: Capture,
+        ch: usize,
+        device: String,
+        session: &Arc<AtomicBool>,
+        start: u64,
+        offset: u64,
+    ) -> Self {
+        let (tx, rx) = mpsc::sync_channel(256);
+        let stop = Arc::new(Stop {
+            session: session.clone(),
+            source: AtomicBool::new(false),
+        });
+        let flag = stop.clone();
+        let thread = thread::spawn(move || capture(ch, device, tx, flag, start, offset));
+        Self {
+            stop,
+            thread: Some(thread),
+            rx,
+        }
+    }
+}
+impl Drop for Input {
     fn drop(&mut self) {
-        self.stop.store(true, SeqCst);
+        self.stop.source.store(true, SeqCst);
         let (_, empty) = mpsc::channel();
         drop(std::mem::replace(&mut self.rx, empty));
-        for h in self.threads.drain(..) {
+        if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
     }
 }
+struct Replacement {
+    id: String,
+    input: Input,
+    started: Instant,
+}
+const SOURCE: [&str; 2] = ["Microphone", "Computer audio"];
+fn gap_message(ch: usize, start: u64, frames: u64) -> String {
+    format!(
+        "{} at {} ms · {} ms gap",
+        SOURCE[ch],
+        start / 16,
+        frames.div_ceil(16)
+    )
+}
 fn storage_warning(free: u64) -> Option<bool> {
     (free < 1_000_000_000).then_some(free < 256_000_000)
 }
-type Capture = fn(usize, String, mpsc::SyncSender<Event>, Arc<AtomicBool>, u64, u64);
+type Capture = fn(usize, String, mpsc::SyncSender<Event>, Arc<Stop>, u64, u64);
 fn run(
     db: &Library,
     id: Option<i64>,
-    ids: Sources,
+    mut ids: Sources,
     status: &Mutex<Status>,
     rx: Receiver<(Command, u64)>,
     stop: Arc<AtomicBool>,
@@ -327,24 +501,15 @@ fn run(
     let mut checkpoint = Instant::now();
     let mut gaps = vec![];
     'session: loop {
-        let (tx, packets) = mpsc::sync_channel(256);
         let requested = [!ids[0].is_empty(), !ids[1].is_empty()];
         let mut established = false;
         let offset = line.position();
         let start = devices::qpc();
-        let mut inputs = Inputs {
-            stop: stop.clone(),
-            threads: vec![],
-            rx: packets,
-        };
-        for (ch, device) in ids.clone().into_iter().enumerate() {
-            let sender = tx.clone();
-            let flag = stop.clone();
-            inputs.threads.push(thread::spawn(move || {
-                capture(ch, device, sender, flag, start, offset)
-            }));
-        }
-        drop(tx);
+        let mut inputs: [Input; 2] = std::array::from_fn(|ch| {
+            Input::open(capture, ch, ids[ch].clone(), &stop, start, offset)
+        });
+        let mut pending: [Option<Replacement>; 2] = [None, None];
+        let mut disconnected = [None; 2];
         let mut last = [Instant::now(); 2];
         let mut warning = false;
         let pause = loop {
@@ -356,6 +521,14 @@ fn run(
                 devices::qpc(),
             );
             let mut action = match cmd {
+                Ok((Command::Switch(ch, device), time)) if established && id.is_some() => {
+                    pending[ch] = (ids[ch] != device).then(|| Replacement {
+                        input: Input::open(capture, ch, device.clone(), &stop, time, target),
+                        id: device,
+                        started: Instant::now(),
+                    });
+                    None
+                }
                 Ok((Command::Pause, _)) if id.is_some() => Some(true),
                 Ok((Command::Stop, _)) | Err(mpsc::RecvTimeoutError::Disconnected) => Some(false),
                 Ok((Command::Discard, _)) => {
@@ -372,42 +545,82 @@ fn run(
             }
             let mut s = crate::control_lock(status);
             s.ms = target / 16;
-            let packets: Box<dyn Iterator<Item = Event> + '_> = if action.is_some() {
-                Box::new(inputs.rx.iter())
-            } else {
-                Box::new(inputs.rx.try_iter().take(256))
-            };
-            for packet in packets {
-                match packet {
-                    Event::Samples(ch, stamp, data, rate) => {
-                        s.levels[ch] = data
-                            .iter()
-                            .map(|v| v.abs())
-                            .fold(0., f32::max)
-                            .min(1.0)
-                            .sqrt();
-                        last[ch] = Instant::now();
-                        line.push(ch, stamp, &data, rate);
-                    }
-                    Event::Health(ch, ok) => {
-                        s.live[ch] = ok;
-                        if !ok {
-                            s.warning = format!(
-                                "{} disconnected at {}s. Retrying the same device.",
-                                if ch == 0 {
-                                    "Microphone"
-                                } else {
-                                    "Computer audio"
-                                },
-                                s.ms / 1000
-                            );
-                            gaps.push(s.warning.clone());
-                            warning = true
+            for (channel, input) in inputs.iter_mut().enumerate() {
+                let packets: Box<dyn Iterator<Item = Event> + '_> = if action.is_some() {
+                    Box::new(input.rx.iter())
+                } else {
+                    Box::new(input.rx.try_iter().take(256))
+                };
+                for packet in packets {
+                    match packet {
+                        Event::Samples(ch, stamp, data, rate) => {
+                            s.levels[ch] = data
+                                .iter()
+                                .map(|v| v.abs())
+                                .fold(0., f32::max)
+                                .min(1.0)
+                                .sqrt();
+                            last[ch] = Instant::now();
+                            if let Some((at, lost)) = line.push(ch, stamp, &data, rate) {
+                                s.warning = gap_message(ch, at, lost);
+                                gaps.push(s.warning.clone());
+                            }
+                        }
+                        Event::Health(ch, ok) => {
+                            s.live[ch] = ok;
+                            if !ok && disconnected[ch].is_none() {
+                                disconnected[ch] = Some(target);
+                                s.levels[ch] = 0.;
+                                s.warning = format!(
+                                    "{} disconnected at {} ms. Retrying the same device.",
+                                    SOURCE[ch], s.ms
+                                );
+                                warning = true
+                            }
+                        }
+                        Event::Gap(ch, stamp, gap) => {
+                            match gap {
+                                Discontinuity::Missing(frames) => {
+                                    let msg = gap_message(ch, stamp.saturating_sub(frames), frames);
+                                    // Loopback can stop delivering packets during silence.
+                                    if ch == 0 {
+                                        s.warning = msg.clone();
+                                    }
+                                    gaps.push(msg);
+                                }
+                                Discontinuity::Unknown => {
+                                    gaps.push(format!("{} at {} ms · Windows reported a discontinuity. No confirmed loss.", SOURCE[ch], stamp / 16));
+                                }
+                            }
                         }
                     }
-                    Event::Gap(ch) => {
-                        s.warning = format!("Audio gap on channel {} at {}s", ch + 1, s.ms / 1000);
-                        gaps.push(s.warning.clone());
+                }
+                if action.is_none() {
+                    if let Some(candidate) = pending[channel].take() {
+                        match candidate.input.rx.try_recv() {
+                            Ok(Event::Health(_, true)) => {
+                                *input = candidate.input;
+                                line.clear_source_from(channel, target);
+                                ids[channel] = candidate.id;
+                                s.sources[channel] = Some(ids[channel].clone());
+                                s.live[channel] = true;
+                                s.levels[channel] = 0.;
+                                if s.warning.starts_with(SOURCE[channel]) {
+                                    s.warning.clear();
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty)
+                                if candidate.started.elapsed() < Duration::from_millis(1500) =>
+                            {
+                                pending[channel] = Some(candidate)
+                            }
+                            _ => {
+                                s.warning = format!(
+                                    "{} switch failed. Previous device kept.",
+                                    SOURCE[channel]
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -419,11 +632,13 @@ fn run(
                     if action.is_none() {
                         s.warning="Selected devices could not start. Refresh devices, choose available sources and try again.".into();
                     }
+                    s.ms = offset / 16;
                     drop(s);
-                    drop(inputs);
                     line.clear_pending();
                     if offset == 0 {
                         discard = true
+                    } else if action.is_none() {
+                        break true;
                     }
                     break 'session;
                 } else {
@@ -435,7 +650,11 @@ fn run(
                     s.levels[ch] = 0.
                 }
             }
-            if !s.live.iter().any(|v| *v) && target - offset > 32000 && action.is_none() {
+            if !s.live.iter().any(|v| *v)
+                && target - offset > 32000
+                && action.is_none()
+                && pending.iter().all(Option::is_none)
+            {
                 s.warning = "No sources available. Check devices before resuming.".into();
                 action = Some(id.is_some())
             }
@@ -462,6 +681,22 @@ fn run(
                 }
                 checkpoint = Instant::now()
             }
+            for (ch, lost) in disconnected.iter_mut().enumerate() {
+                if (s.live[ch] || action.is_some())
+                    && let Some(at) = lost.take()
+                {
+                    let msg = format!(
+                        "{} disconnected at {} ms · {} ms gap",
+                        SOURCE[ch],
+                        at / 16,
+                        target.saturating_sub(at).div_ceil(16)
+                    );
+                    gaps.push(msg.clone());
+                    if s.live[ch] {
+                        s.warning = format!("{msg}. Reconnected.");
+                    }
+                }
+            }
             if gaps.len() > 1000 {
                 gaps.truncate(1000)
             }
@@ -483,6 +718,7 @@ fn run(
                 break p;
             }
         };
+        drop(pending);
         drop(inputs);
         if !pause {
             break;
@@ -499,9 +735,15 @@ fn run(
         }
         loop {
             match rx.recv() {
+                Ok((Command::Switch(ch, device), _)) => {
+                    ids[ch] = device.clone();
+                    crate::control_lock(status).sources[ch] = Some(device);
+                }
                 Ok((Command::Resume, _)) => {
                     stop.store(false, SeqCst);
-                    crate::control_lock(status).mode = "starting".into();
+                    let mut s = crate::control_lock(status);
+                    s.mode = "starting".into();
+                    s.warning.clear();
                     break;
                 }
                 Ok((Command::Pause, _)) => continue,

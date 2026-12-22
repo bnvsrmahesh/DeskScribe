@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 preview
+
+- Buffer each audio input independently, measure gaps, and switch devices during live or paused capture.
+- Resume transcription at completed 28-second chunks. Allow concurrent recording and transcription as an opt-in setting.
+- Add a Vulkan worker option with CPU fallback and a lighter Base model.
+- Review stored audio and delete completed WAV files individually or through a confirmed age policy. Existing review reminders stay manual.
+- Preview AI model setup in Models. This preview has no network or credential handling.
+
 ## 0.1.2 preview
 
 - Added visible Open recording and folder actions on meeting rows. Timestamp and title links still work.

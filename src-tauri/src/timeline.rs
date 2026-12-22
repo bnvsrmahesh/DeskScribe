@@ -55,18 +55,29 @@ impl Timeline {
     pub fn clear_pending(&mut self) {
         self.buffer.clear()
     }
-    pub fn push(&mut self, ch: usize, stamp: u64, mono: &[f32], rate: u32) {
-        if mono.is_empty() || rate == 0 {
-            return;
+    pub fn clear_source_from(&mut self, ch: usize, stamp: u64) {
+        for frame in self
+            .buffer
+            .iter_mut()
+            .skip(stamp.saturating_sub(self.at) as usize)
+        {
+            frame[ch] = 0;
         }
-        let count = ((mono.len() * 16000 + rate as usize / 2) / rate as usize).min(32000);
-        for n in 0..count {
-            let Some(ix) = (stamp + n as u64).checked_sub(self.at) else {
-                continue;
-            };
-            if ix >= 32000 {
-                break;
-            }
+    }
+    /// Return the first missing frame and length if part of this packet was
+    /// already written, or if the writer is more than ten seconds behind.
+    pub fn push(&mut self, ch: usize, stamp: u64, mono: &[f32], rate: u32) -> Option<(u64, u64)> {
+        if mono.is_empty() || rate == 0 {
+            return None;
+        }
+        // Keep memory bounded even on implausible timestamps. Allow room
+        // for both the input queues and a delayed disk checkpoint.
+        const WINDOW: u64 = 10 * 16000;
+        let count = (mono.len() * 16000 + rate as usize / 2) / rate as usize;
+        let first = self.at.saturating_sub(stamp).min(count as u64);
+        let end = (self.at + WINDOW).saturating_sub(stamp).min(count as u64);
+        for n in first as usize..end as usize {
+            let ix = stamp + n as u64 - self.at;
             if ix as usize >= self.buffer.len() {
                 self.buffer.resize(ix as usize + 1, [0; 2]);
             }
@@ -74,6 +85,13 @@ impl Timeline {
             let b = ((n + 1) * mono.len() / count).max(a + 1);
             let x = mono[a..b].iter().sum::<f32>() / (b - a) as f32;
             self.buffer[ix as usize][ch] = (x.clamp(-1., 1.) * 32767.) as i16;
+        }
+        if first != 0 {
+            Some((stamp, first))
+        } else if end < count as u64 {
+            Some((stamp + end, count as u64 - end))
+        } else {
+            None
         }
     }
     pub fn drain(&mut self, n: usize) -> Vec<i16> {

@@ -1,4 +1,8 @@
-# Test report | 0.1.2 preview
+# Test report | 0.2.0 preview
+
+The 0.2.0 Windows run passed 53 Rust tests and 25 frontend tests. New cases cover simulated live and paused source changes, a delayed writer, source-specific gap timing, GPU fallback, job recovery and retention eligibility. The isolated desktop run processed synthetic speech across a restart after the first 28 seconds. It checked the merged timestamps, cleared checkpoints, canceled an audio deletion and applied confirmed retention to an old completed file while preserving its transcript.
+
+## Earlier 0.1.2 baseline
 
 The statuses apply only to the method and scope in each row. A simulated pass does not certify physical devices. No live microphone, real call, screen recording or confidential meeting was used. All media fixtures were generated outside the source tree.
 

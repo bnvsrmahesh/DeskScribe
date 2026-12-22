@@ -1,6 +1,16 @@
 # Offline speech recognition evaluation
 
-## Decision
+## 0.2.0 GPU package
+
+For the same 13.60 seconds of synthetic speech on one active channel, the release Medium worker using Vulkan on a 4 GB NVIDIA laptop GPU took 57.54 seconds on first use, including loading. Another launch took 29.24 seconds. Once loaded, Medium processed a second copy of the clip in 7.29 and 7.35 seconds respectively. The release CPU worker took 45.71 seconds including loading and 33.68 seconds for its second copy. Loaded Small and Base took 3.00 and 1.06 seconds on the GPU. All first-pass results had one word error out of 30. The test used four CPU threads and English. The test is too small to rank real meeting accuracy. Two active channels require separate inference.
+
+Use `scripts/evaluation.ps1 -Worker <executable> -Warm` after preparing local fixtures. The repeated pass checks offset handling. The numbers below are earlier CPU-only results.
+
+## Worker count experiment
+
+Run `node scripts/compare-workers.mjs` with the evaluation fixtures and the Vulkan worker. Four consecutive 28-second blocks contain repeated synthetic speech, alternating the active channel. The single worker took 67.09 seconds total. Two concurrent workers each processed two blocks and took 84.75 seconds together. Their 32 segments, words and timestamps matched exactly. Observed device-wide peak memory rose from 2,063 to 3,612 MiB, sampled every two seconds. These measurements include model startup. Other tasks on the PC, driver caching and run order can affect the result. This test supports keeping a single worker on this machine. It does not establish speed on a full meeting or other hardware.
+
+## Earlier CPU decision
 
 Use multilingual **Small** as the provisional CPU default. On this one short clip it matched Medium's word error rate and used substantially less memory. None of these runs processed audio faster than playback. Large V3 Turbo remains available. These observations do not predict accuracy or throughput on meetings.
 

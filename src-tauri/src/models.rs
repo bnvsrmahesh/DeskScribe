@@ -13,7 +13,7 @@ pub struct Model {
     pub size: u64,
     pub hash: &'static str,
 }
-pub const CATALOG: [Model; 4] = [
+pub const CATALOG: [Model; 5] = [
     Model {
         id: "small",
         size: 487601967,
@@ -33,6 +33,11 @@ pub const CATALOG: [Model; 4] = [
         id: "large-v3-turbo-q5_0",
         size: 574041195,
         hash: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+    },
+    Model {
+        id: "base",
+        size: 147951465,
+        hash: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
     },
 ];
 pub fn model(name: &str) -> Result<Model> {

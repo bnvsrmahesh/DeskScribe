@@ -8,6 +8,8 @@ import {
   Download,
   Settings,
   AudioLines,
+  FileAudio,
+  Sparkles,
   Mic,
   Monitor,
   FolderOpen,
@@ -37,9 +39,12 @@ type Item = {
   state: string;
   text: boolean;
   progress: number;
+  processedMs?: number;
+  audioBytes?: number;
   warning?: string;
   failure?: string;
 };
+type AudioFile = Item & { audioBytes: number };
 type Line = {
   speaker: string;
   text: string;
@@ -52,11 +57,14 @@ type Model = { id: string; size: number; bytes: number; installed: boolean };
 type Snapshot = {
   items: Item[];
   models: Model[];
+  gpuWorker?: boolean;
+  processor?: string;
   status: {
     mode: string;
     ms: number;
     levels: number[];
     live?: boolean[];
+    sources?: (string | null)[];
     warning: string;
   };
   space: number;
@@ -72,8 +80,11 @@ const defaults = {
   theme: "system",
   model: "small",
   auto: true,
+  background: false,
+  gpu: true,
   startup: false,
   retention: 0,
+  autoDelete: false,
   shortcuts: [
     "Ctrl+Alt+R",
     "Ctrl+Alt+P",
@@ -82,8 +93,15 @@ const defaults = {
     "Ctrl+Alt+T",
   ],
 };
-const nav = [House, History, ListMusic, Download, Settings],
-  labels = ["Home", "History", "Queue", "Models", "Settings", "Transcript"];
+const AUDIO = 6;
+const nav = [
+  [0, House, "Home"],
+  [1, History, "History"],
+  [AUDIO, FileAudio, "Audio files"],
+  [2, ListMusic, "Queue"],
+  [3, Download, "Models"],
+  [4, Settings, "Settings"],
+] as const;
 const languages = {
   en: "English",
   auto: "Auto detect",
@@ -105,6 +123,7 @@ const languages = {
 };
 const mname = (id: string) =>
   ({
+    base: "Base",
     small: "Small",
     medium: "Medium",
     "large-v3-turbo": "Large V3 Turbo",
@@ -122,6 +141,14 @@ const clock = (ms: number) =>
     .map((x) => String(x).padStart(2, "0"))
     .join(":");
 const title = (item: Item) => item.title || item.started.slice(11, 19);
+const fileSize = (bytes: number) =>
+  bytes >= 1e9
+    ? (bytes / 1e9).toFixed(2) + " GB"
+    : bytes >= 1e6
+      ? (bytes / 1e6).toFixed(1) + " MB"
+      : Math.ceil(bytes / 1000) + " KB";
+const recordingDetails = (m: AudioFile) =>
+  `${m.started.slice(0, 10)} · ${clock(m.duration)} · ${fileSize(m.audioBytes)}`;
 const today = () => new Date().toLocaleDateString("sv-SE");
 const asText = (lines: Line[]) =>
   lines
@@ -137,6 +164,7 @@ type Modal = {
   run: () => unknown;
   extra?: () => unknown;
   preview?: string;
+  pending?: boolean;
 };
 const reminder =
   "Record only with permission. Notifications and other apps playing through the selected output can also be recorded.";
@@ -159,7 +187,7 @@ export default function App() {
     [name, rename] = useState(""),
     [picked, pick] = useState("");
   const player = useRef<HTMLAudioElement>(null),
-    folderRevision = useRef(0),
+    libraryRevision = useRef(0),
     selection = useRef<HTMLDivElement>(null),
     actions = useRef<(i: number) => void>(() => {}),
     dialogRef = useRef<HTMLDialogElement>(null);
@@ -192,18 +220,59 @@ export default function App() {
   const refresh = async () => {
     setDev(await call<Device[][]>("devices"));
   };
-  const save = async (changes: Partial<typeof defaults>) => {
+  const save = async (
+    changes: Partial<typeof defaults>,
+    confirmedIds?: number[],
+  ) => {
     const updated = { ...cfg, ...changes };
-    await call("save", updated);
+    await call("save", confirmedIds ? { ...updated, confirmedIds } : updated);
     setCfg(updated);
     tell("Preferences saved.");
   };
+  async function changeRetention(days: number) {
+    if (days === 0) return save({ retention: 0, autoDelete: false });
+    const pending = {
+      title: "Review audio retention",
+      body: "Checking completed recordings…",
+      accept: "Enable auto-delete",
+      pending: true,
+      run: () => {},
+    };
+    dialog(pending);
+    try {
+      const files = await call<AudioFile[]>("retention_preview", { days });
+      dialog((current) =>
+        current !== pending
+          ? current
+          : {
+              title: `Auto-delete audio after ${days} days?`,
+              body:
+                (files.length
+                  ? `This permanently deletes ${files.length} audio file${files.length === 1 ? "" : "s"} now. `
+                  : "No files qualify yet. ") +
+                `In future, audio from completed meetings older than ${days} days will be deleted automatically. Transcripts stay, but playback and retranscription will no longer be available.`,
+              preview: files
+                .map((file) => `${title(file)} · ${recordingDetails(file)}`)
+                .join("\n"),
+              accept: "Enable auto-delete",
+              run: () =>
+                save(
+                  { retention: days, autoDelete: true },
+                  files.map((file) => file.id),
+                ),
+            },
+      );
+    } catch (e) {
+      dialog((current) => (current === pending ? undefined : current));
+      throw e;
+    }
+  }
   async function changeFolder() {
     const saved = await call<
       (Partial<typeof defaults> & { root: string }) | null
     >("root");
     if (!saved?.root) return;
-    folderRevision.current++;
+    libraryRevision.current++;
     setCfg((current) => ({ ...current, ...saved }));
     setData((current) => current && { ...current, root: saved.root });
     tell("Preferences saved.");
@@ -229,11 +298,12 @@ export default function App() {
     let timer: number;
     async function poll() {
       try {
-        const revision = folderRevision.current;
+        const revision = libraryRevision.current;
         const newData = await call<Snapshot>("snapshot", {
           query: page === 1 ? q : "",
+          ...(page === AUDIO && { audioFiles: true }),
         });
-        if (!ended && revision === folderRevision.current) setData(newData);
+        if (!ended && revision === libraryRevision.current) setData(newData);
       } catch (e) {
         if (!ended) fail(String(e));
       }
@@ -406,12 +476,15 @@ export default function App() {
       (acc[item.started.slice(0, 10)] ??= []).push(item);
       return acc;
     }, {});
-  const statusLabel = (item: Item) =>
-    item.state === "working"
-      ? "Transcribing " + item.progress + "%"
-      : item.state === "queued" && !installed
-        ? "Needs model"
-        : item.state;
+  const waiting = active && !cfg.background;
+  function statusLabel(item: Item) {
+    if (item.state === "working") return "Transcribing " + item.progress + "%";
+    if (item.state === "queued") {
+      if (!installed) return "Needs model";
+      if (waiting) return test ? "Waiting for test" : "Waiting for recording";
+    }
+    return item.state;
+  }
   const rows = (list: Item[], empty: string) => (
     <section>
       {list.length ? (
@@ -431,7 +504,8 @@ export default function App() {
               <small>
                 {m.started.slice(0, 10)} · {clock(m.duration)}
                 {m.warning ? " · Check audio" : ""}
-                {cfg.retention > 0 &&
+                {!cfg.autoDelete &&
+                cfg.retention > 0 &&
                 m.state === "ready" &&
                 Date.now() - Date.parse(m.started) > cfg.retention * 86400000
                   ? " · Review audio retention"
@@ -442,8 +516,18 @@ export default function App() {
                   {m.failure}
                 </p>
               )}
-              {m.state === "working" && (
-                <progress value={m.progress} max="100" />
+              {m.state === "queued" && !!m.processedMs && (
+                <small>
+                  Resumes at {clock(m.processedMs)} · {m.progress}% saved
+                </small>
+              )}
+              {(m.state === "working" ||
+                (m.state === "queued" && m.progress > 0)) && (
+                <progress
+                  aria-label={"Transcription for " + title(m)}
+                  value={m.progress}
+                  max="100"
+                />
               )}
             </div>
             <span className={"badge " + m.state}>{statusLabel(m)}</span>
@@ -480,46 +564,81 @@ export default function App() {
       )}
     </section>
   );
-  const devices = dev.map((list, i) => (
-    <div className="device" key={i}>
-      <div className="flex items-center gap-3">
-        <span className="tile">{i ? <Monitor /> : <Mic />}</span>
-        <label className="grow">
-          {i ? "Computer audio" : "Microphone"}
-          <select
-            disabled={active}
-            value={i ? cfg.output : cfg.mic}
-            onChange={(e) =>
-              run(() => save({ [i ? "output" : "mic"]: e.target.value }))
-            }
-          >
-            <option value="">
-              Default · {list.find((d) => d.default)?.name || "Unavailable"}
-            </option>
-            {(i ? cfg.output : cfg.mic) && !ids[i] && (
-              <option value={i ? cfg.output : cfg.mic}>
-                Selected device unavailable
-              </option>
-            )}
-            {list.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name}
-              </option>
-            ))}
-          </select>
-        </label>
+  const inSession = recording || paused;
+  function chooseDevice(channel: number, id: string) {
+    if (!inSession) {
+      void run(() => save({ [channel ? "output" : "mic"]: id }));
+      return;
+    }
+    const device = dev[channel].find((d) => d.id === id);
+    if (!device || id === status?.sources?.[channel]) return;
+    dialog({
+      title: channel ? "Switch computer audio?" : "Switch microphone?",
+      body: `Use ${device.name} for this recording only? The other track and your saved devices stay unchanged. ${reminder}`,
+      accept: "Switch source",
+      run: async () => {
+        await call("switch", { channel, device: id, confirmed: true });
+        tell("Switch requested. Check the device and level when recording.");
+      },
+    });
+  }
+  const devices = dev.map((list, i) => {
+    const selected = inSession
+      ? (status?.sources?.[i] ?? "")
+      : i
+        ? cfg.output
+        : cfg.mic;
+    return (
+      <div className="device" key={i}>
+        <div className="flex items-center gap-3">
+          <span className="tile">{i ? <Monitor /> : <Mic />}</span>
+          <label className="grow">
+            {i ? "Computer audio" : "Microphone"}
+            <select
+              disabled={active && !inSession}
+              value={selected}
+              onChange={(e) => chooseDevice(i, e.target.value)}
+            >
+              {inSession ? (
+                !selected && (
+                  <option value="" disabled>
+                    Off · Choose a device
+                  </option>
+                )
+              ) : (
+                <option value="">
+                  Default · {list.find((d) => d.default)?.name || "Unavailable"}
+                </option>
+              )}
+              {selected && !list.some((d) => d.id === selected) && (
+                <option value={selected} disabled>
+                  Selected device unavailable
+                </option>
+              )}
+              {list.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <div className="meter">
+          <div style={{ width: (status?.levels[i] ?? 0) * 100 + "%" }} />
+        </div>
+        {active && !paused && (!inSession || selected) && (
+          <small>
+            {status?.live?.[i] ? "Connected" : "Waiting for device"}
+          </small>
+        )}
       </div>
-      <div className="meter">
-        <div style={{ width: (status?.levels[i] ?? 0) * 100 + "%" }} />
-      </div>
-      {active && !paused && (
-        <small>{status?.live?.[i] ? "Connected" : "Waiting for device"}</small>
-      )}
-    </div>
-  ));
+    );
+  });
   const queued = items.filter((x) =>
     ["queued", "working", "failed"].includes(x.state),
   );
+  const files = items.filter((m): m is AudioFile => m.audioBytes != null);
+  const reviewOnly = !cfg.autoDelete && cfg.retention > 0;
   const copy = (text: string) =>
     run(async () => {
       await call("copy", { text });
@@ -538,7 +657,21 @@ export default function App() {
       accept: "Delete",
       run: async () => {
         await call("delete", { id: m.id, audioOnly, confirmed: true });
-        go(1);
+        if (page === AUDIO) {
+          libraryRevision.current++;
+          setData(
+            (current) =>
+              current && {
+                ...current,
+                items: current.items.map((item) =>
+                  item.id === m.id
+                    ? { ...item, state: "archived", audioBytes: undefined }
+                    : item,
+                ),
+              },
+          );
+          tell("Audio deleted. The transcript is still in History.");
+        } else go(1);
         source("");
       },
     });
@@ -553,7 +686,7 @@ export default function App() {
         : "Home"
       : page === 5 && meeting
         ? title(meeting)
-        : labels[page];
+        : nav.find(([id]) => id === page)?.[2];
   return (
     <div className="shell">
       <aside>
@@ -562,7 +695,7 @@ export default function App() {
           MeetingAssistant
         </div>
         <nav>
-          {nav.map((Icon, i) => (
+          {nav.map(([i, Icon, label]) => (
             <button
               key={i}
               aria-current={(page === 5 ? 1 : page) === i ? "page" : undefined}
@@ -573,7 +706,7 @@ export default function App() {
               }}
             >
               <Icon />
-              {labels[i]}
+              {label}
               {i === 2 && queued.length > 0 && <b>{queued.length}</b>}
             </button>
           ))}
@@ -604,6 +737,7 @@ export default function App() {
                     "Verified Whisper models for offline use",
                     "Preferences for this PC",
                     meeting?.started.slice(0, 10),
+                    "Manage local audio without deleting transcripts",
                   ][page]}
             </p>
           </div>
@@ -668,17 +802,22 @@ export default function App() {
               </div>
               <div className="grid md:grid-cols-2">{devices}</div>
             </section>
-            {!active && (
-              <div className="flex gap-4 mt-3 justify-end">
-                <button className="link" onClick={() => run(refresh)}>
-                  <RefreshCw />
-                  Refresh devices
-                </button>
+            <div className="flex gap-4 mt-3 justify-end items-center flex-wrap">
+              {inSession && (
+                <small className="mr-auto">
+                  Device changes apply to this recording only.
+                </small>
+              )}
+              <button className="link" onClick={() => run(refresh)}>
+                <RefreshCw />
+                Refresh devices
+              </button>
+              {!active && (
                 <button className="link" onClick={() => start(true)}>
                   Test devices
                 </button>
-              </div>
-            )}
+              )}
+            </div>
             {!installed && data && (
               <div className="note">
                 <Info />
@@ -738,6 +877,73 @@ export default function App() {
             ))}
           </>
         )}
+        {page === AUDIO && (
+          <>
+            <section>
+              <div className="row storage-summary">
+                <div>
+                  <h2>
+                    {fileSize(files.reduce((sum, m) => sum + m.audioBytes, 0))}{" "}
+                    of audio
+                  </h2>
+                  <small>
+                    {files.length} {files.length === 1 ? "file" : "files"} ·{" "}
+                    {cfg.autoDelete
+                      ? `Auto-delete after ${cfg.retention} days`
+                      : reviewOnly
+                        ? `Review after ${cfg.retention} days`
+                        : "Keep forever"}
+                  </small>
+                </div>
+                <button onClick={() => go(4)}>
+                  Audio retention <ChevronRight />
+                </button>
+              </div>
+              {files.map((m) => (
+                <div className="row" key={m.id}>
+                  <span className="tile">
+                    <FileAudio />
+                  </span>
+                  <div className="grow">
+                    <h3>{title(m)}</h3>
+                    <small>{recordingDetails(m)}</small>
+                  </div>
+                  <button
+                    aria-label={"Open folder for " + title(m)}
+                    onClick={() => act("folder", { id: m.id })}
+                  >
+                    <FolderOpen />
+                    Open folder
+                  </button>
+                  {m.state === "ready" && m.text ? (
+                    <button
+                      className="danger"
+                      aria-label={"Delete audio for " + title(m)}
+                      onClick={() => remove(m, true)}
+                    >
+                      <Trash2 />
+                      Delete audio
+                    </button>
+                  ) : (
+                    <span className="badge protected">
+                      Protected · {statusLabel(m)}
+                    </span>
+                  )}
+                </div>
+              ))}
+              {!files.length && (
+                <div className="empty">
+                  <FileAudio />
+                  No audio files available.
+                </div>
+              )}
+            </section>
+            <p className="mt-3 text-sm">
+              Only completed transcripts qualify for audio deletion. Keep the
+              audio if you need playback or want to transcribe again.
+            </p>
+          </>
+        )}
         {page === 2 && (
           <>
             <section className="row mb-4">
@@ -759,9 +965,14 @@ export default function App() {
               </button>
             )}
             {active && (
-              <p>
-                Recording takes priority. Transcription will resume afterward.
+              <p className="note">
+                {waiting
+                  ? "Transcription resumes when capture ends. Completed chunks are saved."
+                  : "Transcription can continue while recording."}
               </p>
+            )}
+            {data?.processor && (
+              <p className="note">Processing with {data.processor}</p>
             )}
             {rows(queued, "No jobs waiting.")}
             <h2 className="mt-7">Recently completed</h2>
@@ -788,7 +999,12 @@ export default function App() {
                   </span>
                   <div className="grow">
                     <h3>{mname(m.id)}</h3>
-                    <small>{Math.round(m.size / 1e6)} MB · Multilingual</small>
+                    <small>
+                      {Math.round(m.size / 1e6)} MB · Multilingual
+                      {m.id === "base" && " · Faster CPU transcription"}
+                      {m.id === "small" && " · Balances speed and accuracy"}
+                      {m.id === "medium" && " · Uses more CPU and memory"}
+                    </small>
                     {!m.installed && m.bytes > 0 && (
                       <progress max={m.size} value={m.bytes} />
                     )}
@@ -843,6 +1059,31 @@ export default function App() {
               the whisper.cpp model repository. Files are verified before use.
               Audio stays on your PC.
             </div>
+            <section className="pad ai-preview" aria-labelledby="ai-title">
+              <div className="flex items-center gap-3 flex-wrap">
+                <Sparkles />
+                <h2 id="ai-title">AI model setup</h2>
+                <span className="badge protected">Preview only</span>
+              </div>
+              <p>
+                For meeting summaries and action items. This preview is
+                inactive. It accepts no credentials and sends no data.
+              </p>
+              <div className="grid md:grid-cols-2 gap-4">
+                <label>
+                  Provider
+                  <select disabled>
+                    <option>Choose a provider</option>
+                  </select>
+                </label>
+                <label>
+                  Model
+                  <select disabled>
+                    <option>Choose a model</option>
+                  </select>
+                </label>
+              </div>
+            </section>
           </>
         )}
         {page === 4 && (
@@ -850,12 +1091,14 @@ export default function App() {
             <section>
               <div className="grid md:grid-cols-2">{devices}</div>
               <div className="row">
-                <button disabled={active} onClick={() => start(true)}>
-                  Test devices
-                </button>
-                <button disabled={active} onClick={() => run(refresh)}>
-                  Refresh devices
-                </button>
+                {inSession ? (
+                  <small>Device changes apply to this recording only.</small>
+                ) : (
+                  <button disabled={active} onClick={() => start(true)}>
+                    Test devices
+                  </button>
+                )}
+                <button onClick={() => run(refresh)}>Refresh devices</button>
               </div>
             </section>
             <section>
@@ -871,15 +1114,18 @@ export default function App() {
               <label className="row">
                 Audio retention
                 <select
-                  value={cfg.retention}
-                  onChange={(e) =>
-                    run(() => save({ retention: +e.target.value }))
-                  }
+                  value={reviewOnly ? "review" : cfg.retention}
+                  onChange={(e) => run(() => changeRetention(+e.target.value))}
                 >
-                  <option value={0}>Keep until deleted</option>
+                  {reviewOnly && (
+                    <option value="review" disabled>
+                      Review after {cfg.retention} days
+                    </option>
+                  )}
+                  <option value={0}>Keep forever</option>
                   {[30, 90, 180].map((n) => (
                     <option key={n} value={n}>
-                      Review after {n} days
+                      Auto-delete after {n} days
                     </option>
                   ))}
                 </select>
@@ -892,6 +1138,23 @@ export default function App() {
                   onChange={(e) => run(() => save({ auto: e.target.checked }))}
                 />
               </label>
+              <div className="row">
+                <div className="grow">
+                  <label htmlFor="background">Transcribe while recording</label>
+                  <small>
+                    Uses more CPU. Leave off to pause the queue and resume from
+                    saved progress.
+                  </small>
+                </div>
+                <input
+                  id="background"
+                  type="checkbox"
+                  checked={cfg.background}
+                  onChange={(e) =>
+                    run(() => save({ background: e.target.checked }))
+                  }
+                />
+              </div>
               <div className="row">
                 Whisper model
                 <button onClick={() => go(3)}>
@@ -913,6 +1176,23 @@ export default function App() {
                   ))}
                 </select>
               </label>
+              <div className="row">
+                <div className="grow">
+                  <label htmlFor="gpu">Use GPU when available</label>
+                  <small>
+                    {data?.gpuWorker
+                      ? "Tries Vulkan for the next job. Falls back to CPU if unavailable."
+                      : "CPU mode. GPU worker or Vulkan driver unavailable."}
+                  </small>
+                </div>
+                <input
+                  type="checkbox"
+                  id="gpu"
+                  checked={cfg.gpu}
+                  disabled={!data?.gpuWorker}
+                  onChange={(e) => run(() => save({ gpu: e.target.checked }))}
+                />
+              </div>
               <label className="row">
                 CPU threads
                 <select
@@ -1246,15 +1526,17 @@ export default function App() {
             <p className="my-4">{modal.body}</p>
             {modal.preview && <pre>{modal.preview}</pre>}
             <div className="tools">
-              <button
-                className="primary"
-                onClick={() => {
-                  dialog(undefined);
-                  void run(modal.run);
-                }}
-              >
-                {modal.accept}
-              </button>
+              {!modal.pending && (
+                <button
+                  className="primary"
+                  onClick={() => {
+                    dialog(undefined);
+                    void run(modal.run);
+                  }}
+                >
+                  {modal.accept}
+                </button>
+              )}
               {modal.extra && (
                 <button
                   onClick={() => {

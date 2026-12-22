@@ -1,4 +1,4 @@
-# Progress | Windows preview 0.1.2
+# Progress | Windows preview 0.2.0
 
 The Rust desktop application, React screens, recognition worker, portable build and Windows installer are available locally. The preview covers all 13 functional areas in the [design](docs/superpowers/specs/2026-12-22-meetingassistant-design.md). Acceptance remains open.
 
@@ -14,8 +14,8 @@ The Rust desktop application, React screens, recognition worker, portable build 
 
 - One WAV per session. Recording stops and saves near 18.4 hours. No automatic file rotation.
 - The selected output includes all applications routed to it. Headphones help limit echo. The two labels describe sources. Only limited matching of identical overlapping text is possible. No individual speaker identification or full echo cancellation.
-- CPU recognition uses 28-second blocks. Words can split at boundaries. A recording takes priority and interrupted jobs may restart from the beginning. On a short synthetic clip even Small took longer than playback.
-- Audio retention is a review reminder. Deletion is manual. Files and the search database are readable on disk. Protect them using Windows controls.
+- Local recognition uses 28-second blocks. Words can split at boundaries. A recording takes priority by default. Interrupted jobs resume at the last compatible checkpoint. GPU packages include CPU fallback.
+- Automatic retention needs explicit confirmation. Earlier review reminders stay manual. Files and the search database are readable on disk. Protect them using Windows controls.
 - The build is unsigned. Test coverage and package inspection do not establish reliability in live meetings. No release has been published.
 
 See [acceptance results](TEST_REPORT.md) and [model results](MODEL_EVALUATION.md).

@@ -3,6 +3,7 @@ use meeting_assistant::{jobs::*, models::*};
 fn reject_untrusted_download() {
     assert!(model("../bad").is_err());
     assert!(model("small").is_ok());
+    assert_eq!(model("base").unwrap().size, 147951465);
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("file");
     std::fs::write(&p, b"bad").unwrap();

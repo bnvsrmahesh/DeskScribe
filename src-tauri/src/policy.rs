@@ -71,7 +71,30 @@ pub fn shortcut_rollback(error: &anyhow::Error, restore: Result<()>) -> anyhow::
 pub fn can_start(mode: &str) -> bool {
     mode.is_empty()
 }
+pub fn switch_target(args: &Value, devices: &Value) -> Result<(usize, String)> {
+    let channel = args["channel"].as_u64().unwrap_or(2) as usize;
+    let device = args["device"].as_str().unwrap_or("");
+    ensure!(
+        args["confirmed"] == true
+            && channel < 2
+            && !device.is_empty()
+            && devices[channel]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|d| d["id"] == device)),
+        notice("Device unavailable. Refresh devices and confirm the new source.")
+    );
+    Ok((channel, device.into()))
+}
 pub fn validate(p: &Value) -> Result<()> {
+    for key in ["autoDelete", "background", "gpu"] {
+        ensure!(p.get(key).is_none_or(Value::is_boolean));
+    }
+    if p.get("retention").is_some() || p["autoDelete"] == true {
+        ensure!(
+            matches!(p["retention"].as_u64(), Some(30 | 90 | 180))
+                || (p["retention"] == 0 && p["autoDelete"] != true)
+        );
+    }
     ensure!((1..=8).contains(&p["threads"].as_u64().unwrap_or(0)));
     model(p["model"].as_str().unwrap_or(""))?;
     ensure!(matches!(

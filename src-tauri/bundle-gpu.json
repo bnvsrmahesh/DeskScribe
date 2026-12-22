@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "resources": {
+      "target/release/worker.exe": "worker.exe",
+      "target/release/worker-gpu.exe": "worker-gpu.exe",
+      "target/redist/*.dll": ""
+    },
+    "windows": {"nsis":{"compression":"none"}}
+  }
+}

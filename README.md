@@ -10,6 +10,8 @@ See the [installation guide](INSTALLATION.md) and [user guide](USER_GUIDE.md). A
 
 ## Development
 
+For GPU packages, install the x64 Vulkan SDK, set `VULKAN_SDK` and use `pwsh -File scripts/build.ps1 -Gpu`. A short Windows checkout path helps MSBuild. The optional build produces a separate Vulkan worker and includes the regular CPU worker for fallback. Use the same feature set for verification as the package being shipped.
+
 Use Windows 11 x64 with the MSVC Rust toolchain, Microsoft C++ Build Tools and Windows SDK, CMake, LLVM with libclang, WebView2, Node 22.12 or a compatible newer release, npm, PowerShell 7 and Gitleaks. Run `pwsh -File scripts/build.ps1` at the project root. The script installs locked JS dependencies, tests and packages the app. Use a clean build directory after changing native compiler flags. User data must stay outside this tree.
 
 ## Review

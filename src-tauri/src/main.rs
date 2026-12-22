@@ -6,6 +6,7 @@ use meeting_assistant::{
     library::{Library, atomic, render, valid_root},
     models, policy,
     queue::{self, Runtime},
+    retention,
 };
 use serde_json::{Value, json};
 use std::{
@@ -136,6 +137,9 @@ const SHORTCUTS: [&str; 5] = [
     "Ctrl+Alt+T",
 ];
 fn hotkeys(app: &AppHandle, cfg: &Value) -> Result<()> {
+    if std::env::var_os("MEETING_ASSISTANT_SMOKE").is_some() {
+        return Ok(());
+    }
     let shortcuts = app.global_shortcut();
     let keys = match cfg.get("shortcuts") {
         None => SHORTCUTS.to_vec(),
@@ -196,25 +200,37 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
     let id = args["id"].as_i64().unwrap_or(-1);
     let dir = db.home.join("Models");
     // Serialize modifications, and always read the latest saved root under the guard.
-    let _preferences = matches!(action, "root" | "save").then(|| control_lock(&rt.preferences));
+    let _preferences =
+        matches!(action, "root" | "save" | "start" | "test").then(|| control_lock(&rt.preferences));
     let cfg = db.settings();
     match action {
         "snapshot" => {
             let status = control_lock(&rt.recorder).snapshot();
-            let items = db.list(args["query"].as_str().unwrap_or(""))?;
+            let mut items = db.list(args["query"].as_str().unwrap_or(""))?;
+            if args["audioFiles"] == true {
+                retention::annotate(&db, &mut items);
+            }
             let catalog:Vec<_>=models::CATALOG.iter().map(|m|{
  let p=dir.join(m.file());
  json!({"id":m.id,"size":m.size,"installed":p.is_file() && p.metadata().map(|v|v.len()).unwrap_or(0)==m.size,"bytes":p.with_extension("partial").metadata().map(|s|s.len()).unwrap_or(0)})
  }).collect();
             return Ok(
-                json!({"status":status,"items":items,"models":catalog,"transfer":*control_lock(&rt.transfer),"notice":*control_lock(&rt.notice),"space":fs2::available_space(&dir).unwrap_or(0),"root":db.root()}),
+                json!({"status":status,"items":items,"models":catalog,"transfer":*control_lock(&rt.transfer),"notice":*control_lock(&rt.notice),"space":fs2::available_space(&dir).unwrap_or(0),"root":db.root(),"gpuWorker":queue::gpu_available(),"processor":*control_lock(&rt.processor)}),
             );
         }
         "settings" => return Ok(cfg),
         "devices" => return devices::devices(),
+        "retention_preview" => {
+            return Ok(Value::Array(retention::preview(
+                &db,
+                args["days"].as_u64().unwrap_or(0),
+                chrono::Utc::now(),
+            )?));
+        }
         "save" => {
             policy::validate(&args)?;
             let mut new = args;
+            let batch = retention::prepare(&db, &cfg, &mut new, chrono::Utc::now())?;
             new["root"] = cfg["root"].clone();
             let defaults = json!(SHORTCUTS);
             let previous_keys = cfg.get("shortcuts").unwrap_or(&defaults);
@@ -264,6 +280,12 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             if keys_changed {
                 control_lock(&rt.notice).clear();
             }
+            if cfg["background"] == true && new["background"] != true && rt.active() {
+                rt.interrupt();
+            }
+            if retention::remove(&db, batch).is_err() {
+                *control_lock(&rt.notice) = retention::INCOMPLETE.into();
+            }
         }
         "root" => {
             ensure!(
@@ -291,7 +313,13 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             devices::check_sources(&shown, &actual, args["single"] == true)?;
             ensure!(args["confirmed"] == true);
             record.start(db.inner().clone(), actual, action == "test")?;
-            rt.interrupt();
+            if cfg["background"] != true {
+                rt.interrupt();
+            }
+        }
+        "switch" => {
+            let (channel, device) = policy::switch_target(&args, &devices::devices()?)?;
+            control_lock(&rt.recorder).switch(channel, device)?;
         }
         "stop" | "pause" | "resume" | "discard" => {
             let record = control_lock(&rt.recorder);
@@ -407,6 +435,7 @@ async fn dispatch(app: AppHandle, action: String, args: Value) -> Result<Value, 
             "Settings could not be saved. Check shortcut conflicts, language and startup permissions."
         }
         "copy" => "Private clipboard access failed. Nothing was sent.",
+        "switch" => "Unable to switch. Refresh devices and check the recording status.",
         "export" => "Choose a new filename in a private local folder.",
         "root" => "Choose a writable local folder outside source control and synced folders.",
         "enqueue" => "Audio is missing or this recording is already queued.",
@@ -422,8 +451,12 @@ async fn dispatch(app: AppHandle, action: String, args: Value) -> Result<Value, 
 }
 
 fn main() {
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+    // Isolated WebDriver profiles must never target the user's running app.
+    let mut builder = tauri::Builder::default();
+    if std::env::var_os("MEETING_ASSISTANT_SMOKE").is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)));
+    }
+    let app = builder
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .invoke_handler(tauri::generate_handler![dispatch])
@@ -538,6 +571,25 @@ fn main() {
                         }
                         last_warning = s.warning;
                     }
+                }
+            });
+            let (catalog, runtime) = (db.clone(), rt.clone());
+            std::thread::spawn(move || {
+                loop {
+                    {
+                        let _preferences = control_lock(&runtime.preferences);
+                        if !runtime.active()
+                            && retention::maintain(
+                                &catalog,
+                                &catalog.settings(),
+                                chrono::Utc::now(),
+                            )
+                            .is_err()
+                        {
+                            *control_lock(&runtime.notice) = retention::INCOMPLETE.into();
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(60));
                 }
             });
             tauri::async_runtime::spawn(queue::process(db, rt));
