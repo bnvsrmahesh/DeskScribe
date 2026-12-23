@@ -38,6 +38,8 @@ type Item = {
   duration: number;
   state: string;
   text: boolean;
+  hasSpeech?: boolean;
+  disableVocab?: boolean;
   progress: number;
   processedMs?: number;
   audioBytes?: number;
@@ -45,20 +47,57 @@ type Item = {
   failure?: string;
 };
 type AudioFile = Item & { audioBytes: number };
+type LinePart = {
+  ms: number;
+  end: number;
+  text: string;
+  uncertain?: boolean;
+};
 type Line = {
   speaker: string;
   text: string;
   ms: number;
+  end?: number;
   source?: number;
   possibleEcho?: boolean;
+  uncertain?: boolean;
+  parts?: LinePart[];
 };
 type Device = { id: string; name: string; default: boolean };
-type Model = { id: string; size: number; bytes: number; installed: boolean };
+type Correction = { heard: string; preferred: string };
+type Model = {
+  id: string;
+  size: number;
+  bytes: number;
+  installed: boolean;
+  family?: string;
+  languages?: string;
+  indianEnglishNote?: string;
+  estimatedRamMb?: number;
+  estimatedVramMb?: number;
+  gpuCompatible?: boolean;
+  cpuCompatible?: boolean;
+  recommendedFor?: string;
+  recommended?: boolean;
+};
+type Stage = {
+  stage: string;
+  recordingMs: number;
+  speechMs: number;
+  decodedMs: number;
+  elapsedMs: number;
+  model: string;
+  backend: string;
+  vadFallback: boolean;
+};
 type Snapshot = {
   items: Item[];
   models: Model[];
+  recommendedModel?: string;
+  vad?: Model;
   gpuWorker?: boolean;
   processor?: string;
+  stage?: Stage;
   status: {
     mode: string;
     ms: number;
@@ -77,8 +116,20 @@ const defaults = {
   output: "",
   threads: 4,
   language: "en",
+  recognitionProfile: "general_english",
+  vocabularyProfile: "general",
+  adaptiveNoiseReduction: "auto",
+  autoGain: "auto",
+  rememberCorrections: false,
+  corrections: [] as Correction[],
   theme: "system",
   model: "small",
+  quality: "balanced",
+  skipSilence: true,
+  dedupeEcho: true,
+  highlightUncertain: true,
+  vocabularyEnabled: true,
+  vocabulary: [] as string[],
   auto: true,
   background: false,
   gpu: true,
@@ -93,6 +144,71 @@ const defaults = {
     "Ctrl+Alt+T",
   ],
 };
+const recognitionProfiles: Record<string, string> = {
+  general_english: "General English (en)",
+  indian_english: "Indian English (Whisper 'en' + domain hints)",
+  auto_detect: "Auto-detect language",
+  multilingual: "Multilingual / code-switching",
+};
+const vocabularyProfiles: Record<string, string> = {
+  general: "General",
+  data_engineering: "Data Engineering",
+  cloud_infrastructure: "Cloud & Infrastructure",
+  ai: "AI & Machine Learning",
+  software_development: "Software Development",
+  project_management: "Project Management",
+  indian_business: "Indian Business Terminology",
+  custom: "Custom only",
+};
+const enhancementModes: Record<string, string> = {
+  off: "Off",
+  auto: "Auto (recommended)",
+  on: "Always on",
+};
+function detectCorrection(before: Line[], after: Line[]): Correction | null {
+  for (let i = 0; i < Math.min(before.length, after.length); i++) {
+    const a = before[i].text.trim();
+    const b = after[i].text.trim();
+    if (!a || !b || a === b) continue;
+    const aWords = a.split(/\s+/);
+    const bWords = b.split(/\s+/);
+    let start = 0;
+    while (
+      start < aWords.length &&
+      start < bWords.length &&
+      aWords[start] === bWords[start]
+    )
+      start++;
+    let aEnd = aWords.length - 1;
+    let bEnd = bWords.length - 1;
+    while (
+      aEnd >= start &&
+      bEnd >= start &&
+      aWords[aEnd] === bWords[bEnd]
+    ) {
+      aEnd--;
+      bEnd--;
+    }
+    const heard = aWords
+      .slice(start, aEnd + 1)
+      .join(" ")
+      .replace(/^[.,!?;:]+|[.,!?;:]+$/g, "");
+    const preferred = bWords
+      .slice(start, bEnd + 1)
+      .join(" ")
+      .replace(/^[.,!?;:]+|[.,!?;:]+$/g, "");
+    if (
+      heard &&
+      preferred &&
+      heard.toLowerCase() !== preferred.toLowerCase() &&
+      heard.length <= 64 &&
+      preferred.length <= 64
+    ) {
+      return { heard, preferred };
+    }
+  }
+  return null;
+}
 const AUDIO = 6;
 const nav = [
   [0, House, "Home"],
@@ -185,7 +301,14 @@ export default function App() {
     [editing, edit] = useState(false),
     [original, version] = useState(false),
     [name, rename] = useState(""),
-    [picked, pick] = useState("");
+    [picked, pick] = useState(""),
+    [vocabDraft, setVocabDraft] = useState(""),
+    [editVocabIdx, setEditVocabIdx] = useState<number | null>(null),
+    [editVocabText, setEditVocabText] = useState(""),
+    [editOriginals, setEditOriginals] = useState<Line[]>([]),
+    [pendingCorrection, setPendingCorrection] = useState<Correction | null>(null),
+    [renamingSpeaker, setRenamingSpeaker] = useState<string | null>(null),
+    [speakerDraft, setSpeakerDraft] = useState("");
   const player = useRef<HTMLAudioElement>(null),
     libraryRevision = useRef(0),
     selection = useRef<HTMLDivElement>(null),
@@ -367,6 +490,8 @@ export default function App() {
     setLines([]);
     version(orig);
     edit(false);
+    setPendingCorrection(null);
+    setRenamingSpeaker(null);
     pick("");
     rename(item.title);
     if (item.text)
@@ -915,7 +1040,7 @@ export default function App() {
                     <FolderOpen />
                     Open folder
                   </button>
-                  {m.state === "ready" && m.text ? (
+                  {m.state === "ready" && m.text && m.hasSpeech !== false ? (
                     <button
                       className="danger"
                       aria-label={"Delete audio for " + title(m)}
@@ -926,7 +1051,10 @@ export default function App() {
                     </button>
                   ) : (
                     <span className="badge protected">
-                      Protected · {statusLabel(m)}
+                      Protected ·{" "}
+                      {m.state === "ready" && m.hasSpeech === false
+                        ? "No speech detected"
+                        : statusLabel(m)}
                     </span>
                   )}
                 </div>
@@ -971,7 +1099,30 @@ export default function App() {
                   : "Transcription can continue while recording."}
               </p>
             )}
-            {data?.processor && (
+            {data?.stage?.stage && (
+              <section className="row mb-4">
+                <div className="grow min-w-0">
+                  <h3>{data.stage.stage}</h3>
+                  <small>
+                    {mname(data.stage.model)} ·{" "}
+                    {data.stage.backend || data.processor || "Local"} ·{" "}
+                    {Math.round(data.stage.speechMs / 1000)}s speech
+                    {data.stage.recordingMs > 0
+                      ? ` / ${clock(data.stage.recordingMs)}`
+                      : ""}
+                    {data.stage.elapsedMs > 500 && data.stage.decodedMs > 0
+                      ? ` · ${(data.stage.decodedMs / data.stage.elapsedMs).toFixed(2)}×`
+                      : ""}
+                  </small>
+                  {data.stage.vadFallback && (
+                    <small>
+                      Speech detector missing; using amplitude fallback.
+                    </small>
+                  )}
+                </div>
+              </section>
+            )}
+            {!data?.stage?.stage && data?.processor && (
               <p className="note">Processing with {data.processor}</p>
             )}
             {rows(queued, "No jobs waiting.")}
@@ -998,13 +1149,30 @@ export default function App() {
                     <Download />
                   </span>
                   <div className="grow">
-                    <h3>{mname(m.id)}</h3>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3>{mname(m.id)}</h3>
+                      {m.recommended && (
+                        <span className="badge">Recommended</span>
+                      )}
+                    </div>
                     <small>
-                      {Math.round(m.size / 1e6)} MB · Multilingual
-                      {m.id === "base" && " · Faster CPU transcription"}
-                      {m.id === "small" && " · Balances speed and accuracy"}
-                      {m.id === "medium" && " · Uses more CPU and memory"}
+                      {m.family ? `${m.family} · ` : ""}
+                      {Math.round(m.size / 1e6)} MB ·{" "}
+                      {m.languages || "Multilingual"}
+                      {m.estimatedRamMb ? ` · ~${m.estimatedRamMb} MB RAM` : ""}
+                      {m.estimatedVramMb
+                        ? ` · ~${m.estimatedVramMb} MB VRAM`
+                        : ""}
+                      {!m.indianEnglishNote && m.id === "base" &&
+                        " · Faster CPU transcription"}
+                      {!m.indianEnglishNote && m.id === "small" &&
+                        " · Balances speed and accuracy"}
+                      {!m.indianEnglishNote && m.id === "medium" &&
+                        " · Uses more CPU and memory"}
                     </small>
+                    {m.indianEnglishNote && (
+                      <small className="block">{m.indianEnglishNote}</small>
+                    )}
                     {!m.installed && m.bytes > 0 && (
                       <progress max={m.size} value={m.bytes} />
                     )}
@@ -1059,6 +1227,66 @@ export default function App() {
               the whisper.cpp model repository. Files are verified before use.
               Audio stays on your PC.
             </div>
+            {data?.vad && (
+              <>
+                <h2 className="mt-7">Speech detection</h2>
+                <section>
+                  <div className="row">
+                    <span className="tile">
+                      <AudioLines />
+                    </span>
+                    <div className="grow">
+                      <h3>Silero VAD (v6.2.0)</h3>
+                      <small>
+                        {(data.vad.size / 1e6).toFixed(2)} MB · Skips silent
+                        blocks locally before Whisper runs
+                      </small>
+                      {!data.vad.installed && data.vad.bytes > 0 && (
+                        <progress max={data.vad.size} value={data.vad.bytes} />
+                      )}
+                    </div>
+                    {data.vad.installed ? (
+                      <>
+                        <span className="badge">
+                          <Check />
+                          Verified
+                        </span>
+                        <button
+                          aria-label="Remove Silero VAD"
+                          onClick={() =>
+                            dialog({
+                              title: "Remove speech detector?",
+                              body: "Transcription falls back to basic amplitude checks until reinstalled.",
+                              accept: "Remove",
+                              run: () =>
+                                act("remove", {
+                                  confirmed: true,
+                                  model: data.vad!.id,
+                                }),
+                            })
+                          }
+                        >
+                          <Trash2 />
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        disabled={!!data.transfer}
+                        onClick={() =>
+                          act("download", { model: data.vad!.id })
+                        }
+                      >
+                        {data.transfer === data.vad.id
+                          ? "Downloading…"
+                          : data.vad.bytes
+                            ? "Retry download"
+                            : "Download"}
+                      </button>
+                    )}
+                  </div>
+                </section>
+              </>
+            )}
             <section className="pad ai-preview" aria-labelledby="ai-title">
               <div className="flex items-center gap-3 flex-wrap">
                 <Sparkles />
@@ -1155,12 +1383,59 @@ export default function App() {
                   }
                 />
               </div>
+              <label className="row">
+                Transcription quality
+                <select
+                  value={cfg.quality}
+                  onChange={(e) => run(() => save({ quality: e.target.value }))}
+                >
+                  <option value="fast">Fast · Minimal decoding overhead</option>
+                  <option value="balanced">Balanced (Recommended)</option>
+                  <option value="high">
+                    High accuracy · Deeper search and retries
+                  </option>
+                </select>
+              </label>
               <div className="row">
                 Whisper model
                 <button onClick={() => go(3)}>
                   {mname(cfg.model)} <ChevronRight />
                 </button>
               </div>
+              <label className="row">
+                Recognition profile
+                <select
+                  value={cfg.recognitionProfile}
+                  onChange={(e) => {
+                    const nextProfile = e.target.value;
+                    const nextLang =
+                      nextProfile === "auto_detect" ||
+                      nextProfile === "multilingual"
+                        ? "auto"
+                        : "en";
+                    run(() =>
+                      save({
+                        recognitionProfile: nextProfile,
+                        language: nextLang,
+                      }),
+                    );
+                  }}
+                >
+                  {Object.entries(recognitionProfiles).map(([v, l]) => (
+                    <option value={v} key={v}>
+                      {l}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {cfg.recognitionProfile === "indian_english" && (
+                <div className="row">
+                  <small>
+                    Uses Whisper 'en' language token with accent-aware decoding
+                    and domain hints. No accent conversion.
+                  </small>
+                </div>
+              )}
               <label className="row">
                 Language
                 <select
@@ -1176,6 +1451,89 @@ export default function App() {
                   ))}
                 </select>
               </label>
+              <label className="row">
+                Adaptive noise reduction
+                <select
+                  value={cfg.adaptiveNoiseReduction}
+                  onChange={(e) =>
+                    run(() => save({ adaptiveNoiseReduction: e.target.value }))
+                  }
+                >
+                  {Object.entries(enhancementModes).map(([v, l]) => (
+                    <option value={v} key={v}>
+                      {l}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="row">
+                Automatic volume adjustment
+                <select
+                  value={cfg.autoGain}
+                  onChange={(e) =>
+                    run(() => save({ autoGain: e.target.value }))
+                  }
+                >
+                  {Object.entries(enhancementModes).map(([v, l]) => (
+                    <option value={v} key={v}>
+                      {l}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="row">
+                <div className="grow">
+                  <label htmlFor="skip-silence">Skip silence</label>
+                  <small>
+                    Uses local Silero VAD per channel to skip non-speech noise
+                    while preserving short replies.
+                  </small>
+                </div>
+                <input
+                  id="skip-silence"
+                  type="checkbox"
+                  checked={cfg.skipSilence}
+                  onChange={(e) =>
+                    run(() => save({ skipSilence: e.target.checked }))
+                  }
+                />
+              </div>
+              <div className="row">
+                <div className="grow">
+                  <label htmlFor="dedupe-echo">Reduce duplicate speech</label>
+                  <small>
+                    Flags acoustic echo between computer audio and microphone
+                    using timing, energy and text match.
+                  </small>
+                </div>
+                <input
+                  id="dedupe-echo"
+                  type="checkbox"
+                  checked={cfg.dedupeEcho}
+                  onChange={(e) =>
+                    run(() => save({ dedupeEcho: e.target.checked }))
+                  }
+                />
+              </div>
+              <div className="row">
+                <div className="grow">
+                  <label htmlFor="highlight-uncertain">
+                    Highlight uncertain words
+                  </label>
+                  <small>
+                    Marks low-confidence or quiet segments for quick audio
+                    replay.
+                  </small>
+                </div>
+                <input
+                  id="highlight-uncertain"
+                  type="checkbox"
+                  checked={cfg.highlightUncertain}
+                  onChange={(e) =>
+                    run(() => save({ highlightUncertain: e.target.checked }))
+                  }
+                />
+              </div>
               <div className="row">
                 <div className="grow">
                   <label htmlFor="gpu">Use GPU when available</label>
@@ -1230,6 +1588,247 @@ export default function App() {
                   ))}
                 </select>
               </label>
+            </section>
+            <h2 className="mt-6">Custom vocabulary</h2>
+            <section>
+              <div className="row">
+                <div className="grow">
+                  <label htmlFor="vocab-enabled">
+                    Enable vocabulary assistance
+                  </label>
+                  <small>
+                    Stored locally outside Git as recognition hints for names,
+                    acronyms and product terms.
+                  </small>
+                </div>
+                <input
+                  id="vocab-enabled"
+                  type="checkbox"
+                  checked={cfg.vocabularyEnabled}
+                  onChange={(e) =>
+                    run(() => save({ vocabularyEnabled: e.target.checked }))
+                  }
+                />
+              </div>
+              <label className="row">
+                Vocabulary profile
+                <select
+                  value={cfg.vocabularyProfile}
+                  onChange={(e) =>
+                    run(() => save({ vocabularyProfile: e.target.value }))
+                  }
+                >
+                  {Object.entries(vocabularyProfiles).map(([v, l]) => (
+                    <option value={v} key={v}>
+                      {l}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="pad">
+                <div className="flex gap-3 flex-wrap items-start">
+                  <textarea
+                    aria-label="Add vocabulary terms"
+                    className="grow min-h-16"
+                    placeholder="Add words, paste a comma/newline list, or paste JSON array, e.g. Power BI, PostgreSQL, Databricks"
+                    value={vocabDraft}
+                    onChange={(e) => setVocabDraft(e.target.value)}
+                  />
+                  <button
+                    className="primary"
+                    disabled={!vocabDraft.trim()}
+                    onClick={() => {
+                      let incoming: string[] = [];
+                      const raw = vocabDraft.trim();
+                      if (raw.startsWith("[") || raw.startsWith("{")) {
+                        try {
+                          const parsed = JSON.parse(raw);
+                          const list = Array.isArray(parsed)
+                            ? parsed
+                            : Array.isArray(parsed?.vocabulary)
+                              ? parsed.vocabulary
+                              : [];
+                          incoming = list
+                            .filter((x: unknown) => typeof x === "string")
+                            .map((s: string) => s.trim())
+                            .filter((s: string) => s.length > 0 && s.length <= 64);
+                        } catch {
+                          incoming = [];
+                        }
+                      }
+                      if (!incoming.length) {
+                        incoming = vocabDraft
+                          .split(/[,\r\n]+/)
+                          .map((s) => s.trim())
+                          .filter((s) => s.length > 0 && s.length <= 64);
+                      }
+                      const seen = new Set(
+                        cfg.vocabulary.map((v) => v.toLowerCase()),
+                      );
+                      const next = [...cfg.vocabulary];
+                      for (const term of incoming) {
+                        if (!seen.has(term.toLowerCase()) && next.length < 200) {
+                          seen.add(term.toLowerCase());
+                          next.push(term);
+                        }
+                      }
+                      setVocabDraft("");
+                      void run(() => save({ vocabulary: next }));
+                    }}
+                  >
+                    Add terms
+                  </button>
+                  {cfg.vocabulary.length > 0 && (
+                    <button
+                      onClick={() => {
+                        const payload = JSON.stringify(
+                          {
+                            vocabularyProfile: cfg.vocabularyProfile,
+                            vocabulary: cfg.vocabulary,
+                            corrections: cfg.corrections,
+                          },
+                          null,
+                          2,
+                        );
+                        if (typeof URL !== "undefined" && URL.createObjectURL) {
+                          const url = URL.createObjectURL(
+                            new Blob([payload], { type: "application/json" }),
+                          );
+                          const a = document.createElement("a");
+                          a.href = url;
+                          a.download = "deskscribe-vocabulary.json";
+                          a.click();
+                          URL.revokeObjectURL(url);
+                        }
+                        tell("Vocabulary exported.");
+                      }}
+                    >
+                      Export JSON
+                    </button>
+                  )}
+                  {cfg.vocabulary.length > 0 && (
+                    <button
+                      className="danger"
+                      onClick={() =>
+                        dialog({
+                          title: "Clear custom vocabulary?",
+                          body: `Remove all ${cfg.vocabulary.length} local vocabulary entries?`,
+                          accept: "Clear all",
+                          run: () => save({ vocabulary: [] }),
+                        })
+                      }
+                    >
+                      Clear vocabulary
+                    </button>
+                  )}
+                </div>
+                {cfg.vocabulary.length > 0 && (
+                  <div className="vocab-list">
+                    {cfg.vocabulary.map((term, idx) => (
+                      <div className="vocab-chip" key={idx}>
+                        {editVocabIdx === idx ? (
+                          <>
+                            <input
+                              aria-label="Edit vocabulary term"
+                              value={editVocabText}
+                              onChange={(e) => setEditVocabText(e.target.value)}
+                            />
+                            <button
+                              onClick={() => {
+                                const cleaned = editVocabText.trim();
+                                setEditVocabIdx(null);
+                                if (!cleaned) return;
+                                const next = cfg.vocabulary.map((v, j) =>
+                                  j === idx ? cleaned : v,
+                                );
+                                void run(() => save({ vocabulary: next }));
+                              }}
+                            >
+                              Save
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <span>{term}</span>
+                            <button
+                              className="plain"
+                              aria-label={"Edit " + term}
+                              onClick={() => {
+                                setEditVocabIdx(idx);
+                                setEditVocabText(term);
+                              }}
+                            >
+                              <Pencil />
+                            </button>
+                            <button
+                              className="plain"
+                              aria-label={"Remove " + term}
+                              onClick={() =>
+                                run(() =>
+                                  save({
+                                    vocabulary: cfg.vocabulary.filter(
+                                      (_, j) => j !== idx,
+                                    ),
+                                  }),
+                                )
+                              }
+                            >
+                              <Trash2 />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <div className="row">
+                <div className="grow">
+                  <label htmlFor="remember-corrections">
+                    Remember approved transcript corrections
+                  </label>
+                  <small>
+                    Opt-in only. Approved corrections stay local and assist
+                    future vocabulary hints.
+                  </small>
+                </div>
+                <input
+                  id="remember-corrections"
+                  type="checkbox"
+                  checked={cfg.rememberCorrections}
+                  onChange={(e) =>
+                    run(() => save({ rememberCorrections: e.target.checked }))
+                  }
+                />
+              </div>
+              {cfg.corrections.length > 0 && (
+                <div className="pad">
+                  <div className="vocab-list">
+                    {cfg.corrections.map((c, idx) => (
+                      <div className="vocab-chip" key={idx}>
+                        <span>
+                          {c.heard} → {c.preferred}
+                        </span>
+                        <button
+                          className="plain"
+                          aria-label={"Remove correction " + c.heard}
+                          onClick={() =>
+                            run(() =>
+                              save({
+                                corrections: cfg.corrections.filter(
+                                  (_, j) => j !== idx,
+                                ),
+                              }),
+                            )
+                          }
+                        >
+                          <Trash2 />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </section>
             <h2 className="mt-6">Global shortcuts</h2>
             <section>
@@ -1318,19 +1917,46 @@ export default function App() {
               )}
               <div className="tools">
                 {["saved", "ready", "failed"].includes(meeting.state) && (
-                  <button
-                    onClick={() =>
-                      run(async () => {
-                        await call("enqueue", { id: meeting.id });
-                        go(2);
-                      })
-                    }
-                  >
-                    <RefreshCw />
-                    {meeting.text ? "Retranscribe" : "Transcribe"}
-                  </button>
+                  <>
+                    <button
+                      onClick={() =>
+                        run(async () => {
+                          await call("enqueue", {
+                            id: meeting.id,
+                            disableVocab: !!meeting.disableVocab,
+                          });
+                          go(2);
+                        })
+                      }
+                    >
+                      <RefreshCw />
+                      {meeting.text ? "Retranscribe" : "Transcribe"}
+                    </button>
+                    {cfg.vocabularyEnabled &&
+                      (cfg.vocabulary.length > 0 ||
+                        (cfg.vocabularyProfile !== "general" &&
+                          cfg.vocabularyProfile !== "custom")) && (
+                      <label className="flex items-center gap-2 text-sm">
+                        <input
+                          type="checkbox"
+                          checked={!!meeting.disableVocab}
+                          onChange={(e) =>
+                            run(async () => {
+                              const disableVocab = e.target.checked;
+                              await call("meeting_options", {
+                                id: meeting.id,
+                                disableVocab,
+                              });
+                              select({ ...meeting, disableVocab });
+                            })
+                          }
+                        />
+                        Disable vocabulary for this meeting
+                      </label>
+                    )}
+                  </>
                 )}
-                {meeting.state === "ready" && (
+                {meeting.state === "ready" && meeting.hasSpeech !== false && (
                   <button onClick={() => remove(meeting, true)}>
                     Remove audio
                   </button>
@@ -1397,7 +2023,12 @@ export default function App() {
                         run(async () => {
                           if (editing) {
                             await call("edit", { id: meeting.id, lines });
+                            const diff = detectCorrection(editOriginals, lines);
+                            setPendingCorrection(diff);
                             tell("Corrections saved.");
+                          } else {
+                            setEditOriginals(lines.map((l) => ({ ...l })));
+                            setPendingCorrection(null);
                           }
                           setFind("");
                           pick("");
@@ -1415,6 +2046,49 @@ export default function App() {
                     </button>
                   )}
                 </div>
+                {pendingCorrection && !editing && (
+                  <div className="note flex items-center gap-3 flex-wrap">
+                    <span>
+                      Remember this correction for future vocabulary hints? "{
+                        pendingCorrection.heard
+                      }" → "{pendingCorrection.preferred}"
+                    </span>
+                    <button
+                      className="primary"
+                      onClick={() =>
+                        run(async () => {
+                          const { heard, preferred } = pendingCorrection;
+                          const nextVocab = cfg.vocabulary.some(
+                            (v) => v.toLowerCase() === preferred.toLowerCase(),
+                          )
+                            ? cfg.vocabulary
+                            : [...cfg.vocabulary, preferred].slice(0, 200);
+                          const nextCorr = cfg.corrections.some(
+                            (c) =>
+                              c.heard.toLowerCase() === heard.toLowerCase() &&
+                              c.preferred.toLowerCase() ===
+                                preferred.toLowerCase(),
+                          )
+                            ? cfg.corrections
+                            : [...cfg.corrections, { heard, preferred }].slice(
+                                0,
+                                200,
+                              );
+                          await save({
+                            vocabulary: nextVocab,
+                            corrections: nextCorr,
+                          });
+                          setPendingCorrection(null);
+                        })
+                      }
+                    >
+                      Remember correction
+                    </button>
+                    <button onClick={() => setPendingCorrection(null)}>
+                      Dismiss
+                    </button>
+                  </div>
+                )}
                 {!editing && (
                   <label className="search">
                     <Search />
@@ -1446,7 +2120,7 @@ export default function App() {
                   }
                 >
                   {lines.length === 0 && (
-                    <p className="mt-4">No speech detected.</p>
+                    <p className="mt-4">No speech detected in this recording.</p>
                   )}
                   {lines.map(
                     (l, i) =>
@@ -1487,22 +2161,129 @@ export default function App() {
                                   value={l.text}
                                   onChange={(e) =>
                                     setLines(
-                                      lines.map((v, j) =>
-                                        i === j
-                                          ? { ...v, text: e.target.value }
-                                          : v,
-                                      ),
+                                      lines.map((v, j) => {
+                                        if (i !== j) return v;
+                                        const { parts: _parts, ...rest } = v;
+                                        return { ...rest, text: e.target.value };
+                                      }),
                                     )
                                   }
                                 />
                               </>
                             ) : (
                               <>
-                                <h3>{l.speaker}</h3>
-                                <div className="whitespace-pre-wrap">
-                                  {l.text}
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <h3>{l.speaker}</h3>
+                                  {!original && renamingSpeaker !== l.speaker && (
+                                    <button
+                                      className="plain"
+                                      aria-label={"Rename speaker " + l.speaker}
+                                      title={"Rename speaker " + l.speaker}
+                                      onClick={() => {
+                                        setRenamingSpeaker(l.speaker);
+                                        setSpeakerDraft(l.speaker);
+                                      }}
+                                    >
+                                      <Pencil />
+                                    </button>
+                                  )}
                                 </div>
+                                {!original && renamingSpeaker === l.speaker && (
+                                  <div className="flex items-center gap-2 flex-wrap my-2">
+                                    <input
+                                      aria-label="New speaker name"
+                                      value={speakerDraft}
+                                      onChange={(e) =>
+                                        setSpeakerDraft(e.target.value)
+                                      }
+                                    />
+                                    <button
+                                      className="primary"
+                                      disabled={!speakerDraft.trim()}
+                                      onClick={() =>
+                                        run(async () => {
+                                          const to = speakerDraft.trim();
+                                          if (!to) return;
+                                          await call("rename_speaker", {
+                                            id: meeting.id,
+                                            from: l.speaker,
+                                            to,
+                                          });
+                                          setLines(
+                                            lines.map((row) =>
+                                              row.speaker === l.speaker
+                                                ? { ...row, speaker: to }
+                                                : row,
+                                            ),
+                                          );
+                                          setRenamingSpeaker(null);
+                                          tell("Speaker renamed.");
+                                        })
+                                      }
+                                    >
+                                      Apply speaker name
+                                    </button>
+                                    <button
+                                      onClick={() => setRenamingSpeaker(null)}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                )}
+                                {l.parts && l.parts.length > 1 ? (
+                                  <div className="whitespace-pre-wrap">
+                                    {l.parts.map((part, pi) => (
+                                      <span key={pi}>
+                                        {pi > 0 && " "}
+                                        {pi > 0 && (
+                                          <button
+                                            className="part-seek"
+                                            disabled={!audio}
+                                            title={`Seek to ${clock(part.ms)}`}
+                                            onClick={() => {
+                                              if (player.current) {
+                                                player.current.currentTime =
+                                                  part.ms / 1000;
+                                                void run(() =>
+                                                  player.current?.play(),
+                                                );
+                                              }
+                                            }}
+                                          >
+                                            {clock(part.ms)}
+                                          </button>
+                                        )}{" "}
+                                        <span
+                                          className={
+                                            part.uncertain &&
+                                            cfg.highlightUncertain
+                                              ? "uncertain-span"
+                                              : undefined
+                                          }
+                                        >
+                                          {part.text}
+                                        </span>
+                                      </span>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div
+                                    className={
+                                      "whitespace-pre-wrap" +
+                                      (l.uncertain && cfg.highlightUncertain
+                                        ? " uncertain-span"
+                                        : "")
+                                    }
+                                  >
+                                    {l.text}
+                                  </div>
+                                )}
                               </>
+                            )}
+                            {l.uncertain && cfg.highlightUncertain && (
+                              <small className="uncertain-flag">
+                                Uncertain · Replay to verify
+                              </small>
                             )}
                             {l.possibleEcho && (
                               <small>Possible echo · Check against audio</small>

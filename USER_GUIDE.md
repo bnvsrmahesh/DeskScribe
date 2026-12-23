@@ -1,61 +1,40 @@
-# User guide
+# User guide (DeskScribe v0.3.0)
 
 ## Before the first meeting
 
-1. Open **Models**. Choose a verified local model. Start with Small on memory-constrained PCs. Download and then select the model if needed. Check remaining disk space. Repeating a failed transfer retries the download. You can remove unused models.
-2. Open **Settings**. Select the microphone and the speaker or headset actually used by the meeting. A meeting app can override the Windows default. Choose English, another supported language or automatic detection.
-3. With permission, use **Test devices** for up to ten seconds. Speak and play a suitable sound through the selected output. Check both meters. Testing does not save audio.
-4. Check consent and recording policy. Silence notifications or route other programs to another output. Headphones reduce echo. Bluetooth profile changes can affect quality.
+1. Open **Models** and ensure **Silero VAD v6.2.0** (~0.89 MB) is installed alongside your chosen Whisper speech model (**Large V3 Turbo Q5** ~574 MB recommended on 4 GB GPUs; **Small** ~488 MB for lighter systems; **Base** ~148 MB for quick CPU runs). Model downloads are size- and SHA-256-verified once over HTTPS; all transcription runs offline thereafter.
+2. Open **Settings** and select your microphone and the computer output device used by your meeting app. Run **Test devices** (with permission) to confirm both live level meters before recording.
+3. Choose your **Transcription quality** mode:
+   - **Fast**: Prioritizes turnaround with single-pass greedy decoding and no retries.
+   - **Balanced** *(Recommended)*: Uses Silero VAD, 2 s boundary overlap handling, bounded same-track context, vocabulary hints, and selective beam-search retries on low-confidence spans.
+   - **High accuracy**: Runs Beam Search (`beam_size=3`) upfront with deeper retries (`beam_size=5`) when confidence drops.
 
-## Change the speech model
+## Custom vocabulary
 
-Open **Models** directly, or choose **Settings → Whisper model**. Click **Use model** beside an installed model. Look for **Selected** next to its name. If a model is missing, click **Download** first. You can select Small, Medium, Large V3 Turbo or the smaller Q5 version of Turbo. The Q5 variant was not benchmarked.
+Under **Settings → Custom Vocabulary**:
+- Add technical terms, product names, acronyms, or participant names individually, or paste comma-/newline-separated lists in bulk.
+- Edit, remove, temporarily disable globally, or clear the list (requires confirmation).
+- Terms stay local in your application settings and hint Whisper without forcing invented words onto unrelated silence.
+- To disable vocabulary hints for a specific meeting (e.g., noisy off-topic calls), open that meeting in **History**, check **Disable vocabulary for this meeting**, and click **Retranscribe**.
 
-The selection persists across restarts. A job already processing keeps its model. Jobs waiting in the queue use the selected model when they start. Existing transcripts stay unchanged. To process one again, open it in History and click **Retranscribe** while its audio is still available. Export any important corrections first, since the new transcript becomes the current version.
+## Advanced transcription & queue settings
 
-## Record
+- **Use GPU when available**: Uses local Vulkan acceleration (`worker-gpu.exe`) when present and falls back to CPU (`worker.exe`) automatically on failure.
+- **Skip silence**: Enables Silero VAD filtering per channel before Whisper inference. Quiet speech in `[0.28, 0.50)` backed by sustained audio RMS and short replies (`Yes`, `Okay`, `Thank you`) are preserved; missing or damaged VAD files fall back safely without losing audio.
+- **Reduce duplicate speech**: Compares timing, RMS energy, and text overlap across microphone and computer audio to flag probable speaker bleed (`Possible echo · Check against audio`) instead of silently deleting spoken turns.
+- **Highlight uncertain words**: Marks low-probability spans (`Uncertain · Replay to verify`) so you can click their timestamps to verify against audio.
+- **AI model setup preview**: Remains inactive in this release and makes no external requests.
 
-Click **Start recording** deliberately. Minimize normally. The clock counts saved audio only. Pause for private discussion, then resume deliberately. Stop and save closes both tracks before processing. Discard removes the current recording after confirmation.
+## Queue visibility & checkpoint recovery
 
-**Closing the window during a recording keeps it running.** Once you have confirmed Start recording, the X button hides MeetingAssistant in the Windows notification area. A red circle indicates an active session. Paused sessions remain paused and show an amber pause icon. To reopen, expand the hidden icons by the clock and choose **Open MeetingAssistant** from the tray menu, launch the same app again, or use the restore shortcut. Choose **Stop and save** on Home to finish. Tray **Quit** still prompts during a recording. Cancel leaves recording unchanged.
+The **Queue** tab displays live processing stage telemetry (for example, *Detecting speech & transcribing*), detected speech duration vs total recording duration, elapsed processing time, active model, and actual backend (`GPU (Vulkan)` or `CPU`). Recordings resume from compatible `chunk-v3` checkpoints in `job_chunks` after app restarts or interruptions; changing model, language, recognition profile, preprocessing, quality, VAD flags, or vocabulary safely invalidates stale checkpoints on the affected job.
 
-Closing the window does not prevent Windows from locking, sleeping or shutting down. A lock pauses capture and requires a deliberate resume. Low storage, loss of both devices or a power event may interrupt the session. A new warning can bring the window back into view.
+## Review, playback, edit, and empty transcripts
 
-If one source disconnects, the other keeps recording. Reconnect the device or use **Refresh devices**, choose a microphone or computer output and confirm **Switch source**. A live switch keeps the old device until the replacement starts. A paused switch takes effect on resume. Check the meter after switching. This selection applies to this recording only. Changing the output here does not redirect the meeting app's sound.
+- Microphone turns are labeled **Me** and output audio turns default to **Computer audio**. Both can be renamed during transcript editing.
+- Consecutive utterances on the same channel are grouped into readable paragraphs; embedded timestamp pills jump the audio player directly to any sub-segment start.
+- If a recording contains zero speech, DeskScribe shows **"No speech detected in this recording."** and protects its WAV file from automatic retention cleanup (**Audio files** shows `Protected · No speech detected`).
 
-A gap warning identifies the source, time and estimated missing duration in milliseconds when measurable. A Windows discontinuity without confirmed loss may occur during silence. Check playback around the marked time. The app cannot reconstruct missing words.
+## Record, shortcuts, and storage management
 
-| Default shortcut | Action |
-|---|---|
-| Ctrl + Alt + R | Review and start, or stop and save |
-| Ctrl + Alt + P | Pause or resume |
-| Ctrl + Alt + M | Restore the window |
-| Ctrl + Alt + O | Open today’s folder |
-| Ctrl + Alt + T | Open the latest completed transcript |
-
-Edit shortcuts in Settings. Leave a field empty to disable it. If registration fails, try another combination.
-
-## Open a meeting
-
-On Home under **Today’s recordings**, choose **Open recording** to play the audio and review the transcript. **Open folder** opens that meeting’s dated folder in Windows File Explorer. The same actions appear in History. Queue labels the per-meeting folder button **Meeting folder** to distinguish it from the current recording destination.
-
-## Review and share
-
-Use **Queue** to see progress or retry. Jobs wait for an installed model. By default a new recording pauses transcription. Stop recording to resume automatically at the last complete 28-second chunk. The unfinished chunk is processed again. Changing the language, model or source file can invalidate saved work. Enable **Settings → Transcribe while recording** only if capture stays reliable under load.
-
-**Settings → Use GPU when available** tries local Vulkan acceleration for new jobs when the GPU worker and driver are present. If the worker fails, processing retries on the CPU. Turn it off to force CPU processing. The Queue shows the worker in use. Base is a lighter model option for CPU machines. The separate **AI model setup** preview is inactive and sends nothing.
-
-In **History**, expand a date, search by word or title, and click a meeting. Use the audio player or select a timestamp. “Me” means microphone and “Remote Participants” means computer output. These labels do not identify people.
-
-Use **Edit transcript** to correct text or source labels. Save corrections, or show the original. Export to a new TXT or Markdown filename in a private folder. Copy only content you are allowed to share. **Copy for ChatGPT** shows the exact prompt and selected text, or the whole transcript if nothing is selected. Cancel to leave the clipboard alone. Confirm to copy and paste manually. No automatic submission occurs. Other applications can read clipboard contents.
-
-## Manage storage
-
-Audio uses about 230 MB per hour. Change the destination for future recordings under **Settings → Change folder**. In **Queue**, **Open recording folder** opens the current destination. **Meeting folder** next to a meeting opens its original dated subfolder. Existing files stay in place. Keep older locations accessible.
-
-In **Audio files**, choose **Delete audio** for a completed meeting to keep the transcript and remove its WAV. Playback and retranscription then become unavailable. Deleting a whole meeting also removes its managed files and history. External exports remain separate.
-
-**Settings → Audio retention** defaults to keeping audio. Old review reminders stay manual. Choose 30, 90 or 180 days to preview eligible recordings. Confirming permanently deletes available completed audio that old, including in earlier recording folders. Age is measured from the recording start. The app checks again at startup and about once a minute while idle. Pending or failed jobs stay protected. An old recording can qualify as soon as its transcript completes. Choose **Keep forever** to stop future automatic cleanup.
-
-After an interruption, reopen the app and check History. Review repaired audio before requesting transcription. If disk space is low, free space on both the recording and application drives. Preserve any partial files if repair fails. An interrupted, confirmed deletion will be retried on startup when the folder is accessible. The transcript stays editable after **Remove audio**.
-
+All recording controls, tray backgrounding, live device switching, gap warnings, global keyboard shortcuts (`Ctrl+Alt+R/P/M/O/T`), history search, TXT/Markdown export, local-only copy prompts, manual WAV removal, and opt-in audio retention policies work identically to `v0.2.0`. See [INSTALLATION.md](INSTALLATION.md) and [PRIVACY.md](PRIVACY.md) for storage and security details.

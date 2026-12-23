@@ -22,6 +22,13 @@ pub(crate) struct JobChunk {
     pub content: String,
 }
 
+pub fn has_speech_text(lines: &Value) -> bool {
+    lines.as_array().is_some_and(|arr| {
+        arr.iter()
+            .any(|item| !item["text"].as_str().unwrap_or("").trim().is_empty())
+    })
+}
+
 pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!(
         "{}.partial",
@@ -160,13 +167,24 @@ impl Library {
         }
         let db = Connection::open(home.join("Database/library.sqlite"))?;
         db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;
- CREATE TABLE IF NOT EXISTS meetings(id INTEGER PRIMARY KEY AUTOINCREMENT,root TEXT NOT NULL,folder TEXT NOT NULL,started TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',duration INTEGER DEFAULT 0,state TEXT DEFAULT 'recording',progress INTEGER DEFAULT 0,warning TEXT DEFAULT '',UNIQUE(root,folder));
+ CREATE TABLE IF NOT EXISTS meetings(id INTEGER PRIMARY KEY AUTOINCREMENT,root TEXT NOT NULL,folder TEXT NOT NULL,started TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',duration INTEGER DEFAULT 0,state TEXT DEFAULT 'recording',progress INTEGER DEFAULT 0,warning TEXT DEFAULT '',options TEXT NOT NULL DEFAULT '{}',UNIQUE(root,folder));
  CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY,meeting INTEGER REFERENCES meetings(id) ON DELETE CASCADE,content TEXT NOT NULL,edited INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS job_failures(meeting INTEGER PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,reason TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS job_chunks(meeting INTEGER REFERENCES meetings(id) ON DELETE CASCADE,done INTEGER NOT NULL,digest BLOB NOT NULL,content TEXT NOT NULL,PRIMARY KEY(meeting,done));
  CREATE TRIGGER IF NOT EXISTS clear_job_chunks AFTER UPDATE OF state ON meetings WHEN NEW.state IN ('ready','archiving','archived','deleting') BEGIN DELETE FROM job_chunks WHERE meeting=NEW.id; END;
  CREATE TRIGGER IF NOT EXISTS clear_job_error AFTER UPDATE OF state ON meetings WHEN NEW.state!='failed' BEGIN DELETE FROM job_failures WHERE meeting=NEW.id; END;
  CREATE VIRTUAL TABLE IF NOT EXISTS searchable USING fts5(body);")?;
+        let has_options: bool = db
+            .prepare("PRAGMA table_info(meetings)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|col| col == "options");
+        if !has_options {
+            db.execute(
+                "ALTER TABLE meetings ADD COLUMN options TEXT NOT NULL DEFAULT '{}'",
+                [],
+            )?;
+        }
         Ok(Self {
             home,
             db: Mutex::new(db),
@@ -217,7 +235,7 @@ impl Library {
             atomic(
                 &dir.join("Metadata.json"),
                 &serde_json::to_vec_pretty(
-                    &json!({"schema":1,"id":id,"started":time,"channels":["Me","Remote Participants"],"rate":16000}),
+                    &json!({"schema":1,"id":id,"started":time,"channels":["Me","Computer audio"],"rate":16000}),
                 )?,
             )?;
             tx.commit()?;
@@ -345,16 +363,25 @@ impl Library {
         let mut q=db.prepare("SELECT id,started,title,duration,state,progress,warning,
             EXISTS(SELECT 1 FROM versions WHERE meeting=meetings.id),
             coalesce((SELECT reason FROM job_failures WHERE meeting=meetings.id),''),
-            coalesce((SELECT max(done)/64 FROM job_chunks WHERE meeting=meetings.id),0)
+            coalesce((SELECT max(done)/64 FROM job_chunks WHERE meeting=meetings.id),0),
+            coalesce((SELECT content FROM versions WHERE meeting=meetings.id ORDER BY id DESC LIMIT 1),''),
+            options
             FROM meetings WHERE ?1='' OR instr(lower(title),lower(?1)) OR id IN(SELECT rowid FROM searchable WHERE searchable MATCH ?2) ORDER BY id DESC")?;
         let pattern = format!("\"{}\"", query.replace('"', "\"\""));
         let rows = q.query_map(params![query, pattern], |r| {
+            let latest: String = r.get(10)?;
+            let has_speech = serde_json::from_str::<Value>(&latest)
+                .ok()
+                .is_some_and(|v| has_speech_text(&v));
+            let opts: Value = serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or(json!({}));
             Ok(json!({
                 "id":r.get::<_,i64>(0)?, "started":r.get::<_,String>(1)?,
                 "title":r.get::<_,String>(2)?, "duration":r.get::<_,i64>(3)?,
                 "state":r.get::<_,String>(4)?, "progress":r.get::<_,i32>(5)?,
                 "warning":r.get::<_,String>(6)?, "text":r.get::<_,bool>(7)?,
-                "failure":r.get::<_,String>(8)?, "processedMs":r.get::<_,i64>(9)?
+                "failure":r.get::<_,String>(8)?, "processedMs":r.get::<_,i64>(9)?,
+                "hasSpeech": has_speech,
+                "disableVocab": opts["disableVocab"] == true
             }))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -374,8 +401,34 @@ impl Library {
         )?;
         Ok(())
     }
+    pub fn job_options(&self, id: i64) -> Result<Value> {
+        let raw: String = self.connection()?.query_row(
+            "SELECT options FROM meetings WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&raw).unwrap_or(json!({})))
+    }
+    pub fn set_disable_vocab(&self, id: i64, disable: bool) -> Result<()> {
+        let mut opts = self.job_options(id)?;
+        if !opts.is_object() {
+            opts = json!({});
+        }
+        opts["disableVocab"] = json!(disable);
+        self.connection()?.execute(
+            "UPDATE meetings SET options=? WHERE id=?",
+            params![serde_json::to_string(&opts)?, id],
+        )?;
+        Ok(())
+    }
     pub fn enqueue(&self, id: i64) -> Result<()> {
+        self.enqueue_with_options(id, None)
+    }
+    pub fn enqueue_with_options(&self, id: i64, disable_vocab: Option<bool>) -> Result<()> {
         ensure!(self.dir(id)?.join("Audio.wav").is_file());
+        if let Some(disable) = disable_vocab {
+            self.set_disable_vocab(id, disable)?;
+        }
         ensure!(self.connection()?.execute("UPDATE meetings SET state='queued',progress=CASE WHEN state='failed' THEN progress ELSE 0 END WHERE id=? AND state IN ('saved','ready','failed')",[id])?==1);
         Ok(())
     }

@@ -86,4 +86,25 @@ fn only_confirmed_expired_transcribed_audio_is_removed_and_policy_repeats() {
     assert_eq!(db.segments(old, false).unwrap()[0]["text"], "Keep this");
     retention::maintain(&db, &new, now + Duration::days(1)).unwrap();
     assert!(!audio(recent) && protected.into_iter().all(audio));
+
+    // An old meeting whose transcription found zero speech ([]) must never lose its audio.
+    let empty_id = db
+        .reserve((now - Duration::days(45)).fixed_offset())
+        .unwrap();
+    std::fs::write(db.dir(empty_id).unwrap().join("Audio.wav"), [2; 48]).unwrap();
+    db.finish(empty_id, 1000, false).unwrap();
+    db.publish(empty_id, &json!([]), false).unwrap();
+    assert!(retention::preview(&db, 30, now).unwrap().iter().all(|m| m["id"] != empty_id));
+    retention::maintain(&db, &new, now + Duration::days(1)).unwrap();
+    assert!(audio(empty_id));
+
+    // Deleting audio during active queue processing (queued or working) is refused.
+    db.state(old, "queued", 0).unwrap();
+    let queued_wav = db.dir(old).unwrap().join("Audio.wav");
+    std::fs::write(&queued_wav, [3; 48]).unwrap();
+    assert!(db.delete(old, true, false).is_err());
+    assert!(queued_wav.exists());
+    assert_eq!(db.claim().unwrap(), Some(old));
+    assert!(db.delete(old, true, false).is_err());
+    assert!(queued_wav.exists());
 }

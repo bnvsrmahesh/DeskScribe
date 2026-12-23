@@ -40,6 +40,16 @@ pub const CATALOG: [Model; 5] = [
         hash: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
     },
 ];
+pub const VAD_MODEL: Model = Model {
+    id: "silero-v6.2.0",
+    size: 885098,
+    hash: "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+};
+
+pub fn is_vad(name: &str) -> bool {
+    name == VAD_MODEL.id
+}
+
 pub fn model(name: &str) -> Result<Model> {
     CATALOG
         .iter()
@@ -47,9 +57,95 @@ pub fn model(name: &str) -> Result<Model> {
         .copied()
         .ok_or(anyhow::anyhow!("Unknown model"))
 }
+
+pub fn model_or_vad(name: &str) -> Result<Model> {
+    if is_vad(name) {
+        Ok(VAD_MODEL)
+    } else {
+        model(name)
+    }
+}
+
 impl Model {
     pub fn file(&self) -> String {
         format!("ggml-{}.bin", self.id)
+    }
+    pub fn url(&self) -> String {
+        if is_vad(self.id) {
+            format!(
+                "https://huggingface.co/ggml-org/whisper-vad/resolve/main/{}",
+                self.file()
+            )
+        } else {
+            format!(
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/{}",
+                self.file()
+            )
+        }
+    }
+    pub fn metadata(&self) -> serde_json::Value {
+        match self.id {
+            "base" => serde_json::json!({
+                "family": "Whisper Base",
+                "languages": "99 languages (multilingual)",
+                "indianEnglishNote": "Fastest; lower accuracy on regional accents and jargon.",
+                "estimatedRamMb": 450,
+                "estimatedVramMb": 380,
+                "gpuCompatible": true,
+                "cpuCompatible": true,
+                "recommendedFor": "Quick drafts on low-memory CPUs"
+            }),
+            "small" => serde_json::json!({
+                "family": "Whisper Small",
+                "languages": "99 languages (multilingual)",
+                "indianEnglishNote": "Provisional CPU baseline; good everyday speed.",
+                "estimatedRamMb": 900,
+                "estimatedVramMb": 780,
+                "gpuCompatible": true,
+                "cpuCompatible": true,
+                "recommendedFor": "Everyday CPU-only laptops"
+            }),
+            "medium" => serde_json::json!({
+                "family": "Whisper Medium",
+                "languages": "99 languages (multilingual)",
+                "indianEnglishNote": "Strong v0.2.0 baseline; slower than Turbo Q5 on 4 GB GPU.",
+                "estimatedRamMb": 2100,
+                "estimatedVramMb": 2060,
+                "gpuCompatible": true,
+                "cpuCompatible": true,
+                "recommendedFor": "High-accuracy baseline when GPU memory permits"
+            }),
+            "large-v3-turbo-q5_0" => serde_json::json!({
+                "family": "Whisper Large V3 Turbo (Q5_0)",
+                "languages": "99 languages (transcription only, no translation)",
+                "indianEnglishNote": "Recommended for Indian English on 4 GB RTX 500 Ada GPU (~1.0 GB VRAM).",
+                "estimatedRamMb": 1200,
+                "estimatedVramMb": 1050,
+                "gpuCompatible": true,
+                "cpuCompatible": true,
+                "recommendedFor": "Best accuracy-to-speed balance on 4 GB GPUs"
+            }),
+            "large-v3-turbo" => serde_json::json!({
+                "family": "Whisper Large V3 Turbo (F16)",
+                "languages": "99 languages (transcription only, no translation)",
+                "indianEnglishNote": "Full-precision Turbo; tight on 4 GB GPU if other apps use VRAM.",
+                "estimatedRamMb": 2200,
+                "estimatedVramMb": 2300,
+                "gpuCompatible": true,
+                "cpuCompatible": true,
+                "recommendedFor": "Maximum Turbo precision with 6+ GB VRAM"
+            }),
+            _ => serde_json::json!({
+                "family": "Silero VAD",
+                "languages": "Language-agnostic speech detector",
+                "indianEnglishNote": "Skips confirmed silence before Whisper inference.",
+                "estimatedRamMb": 40,
+                "estimatedVramMb": 0,
+                "gpuCompatible": false,
+                "cpuCompatible": true,
+                "recommendedFor": "Required for speech-aware silence skipping"
+            }),
+        }
     }
 }
 pub fn verify(path: &Path, m: &Model) -> Result<bool> {
@@ -67,10 +163,7 @@ pub fn download(dir: &Path, m: Model) -> Result<()> {
     if path.exists() && verify(&path, &m)? {
         return Ok(());
     }
-    let url = format!(
-        "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/{}",
-        m.file()
-    );
+    let url = m.url();
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(3600))

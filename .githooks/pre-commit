@@ -1,2 +1,5 @@
 #!/bin/sh
-exec pwsh -NoProfile -File scripts/privacy.ps1 -Mode Staged
+if command -v pwsh >/dev/null 2>&1; then
+  exec pwsh -NoProfile -File scripts/privacy.ps1 -Mode Staged
+fi
+exec powershell -NoProfile -ExecutionPolicy Bypass -File scripts/privacy.ps1 -Mode Staged

@@ -210,12 +210,43 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             if args["audioFiles"] == true {
                 retention::annotate(&db, &mut items);
             }
-            let catalog:Vec<_>=models::CATALOG.iter().map(|m|{
- let p=dir.join(m.file());
- json!({"id":m.id,"size":m.size,"installed":p.is_file() && p.metadata().map(|v|v.len()).unwrap_or(0)==m.size,"bytes":p.with_extension("partial").metadata().map(|s|s.len()).unwrap_or(0)})
- }).collect();
+            let gpu_ok = queue::gpu_available();
+            let active_profile = meeting_assistant::profiles::RecognitionProfile::parse(
+                cfg["recognitionProfile"].as_str().unwrap_or("general_english"),
+            );
+            let recommended_model = active_profile.recommended_model(gpu_ok);
+            let catalog: Vec<_> = models::CATALOG
+                .iter()
+                .map(|m| {
+                    let p = dir.join(m.file());
+                    let mut entry = m.metadata();
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("id".into(), json!(m.id));
+                        obj.insert("size".into(), json!(m.size));
+                        obj.insert(
+                            "installed".into(),
+                            json!(p.is_file() && p.metadata().map(|v| v.len()).unwrap_or(0) == m.size),
+                        );
+                        obj.insert(
+                            "bytes".into(),
+                            json!(p.with_extension("partial").metadata().map(|s| s.len()).unwrap_or(0)),
+                        );
+                        obj.insert("recommended".into(), json!(m.id == recommended_model));
+                    }
+                    entry
+                })
+                .collect();
+            let vad_file = dir.join(models::VAD_MODEL.file());
+            let vad_installed = vad_file.is_file()
+                && vad_file.metadata().map(|v| v.len()).unwrap_or(0) == models::VAD_MODEL.size;
+            let vad_bytes = vad_file
+                .with_extension("partial")
+                .metadata()
+                .map(|s| s.len())
+                .unwrap_or(0);
+            let stage = control_lock(&rt.stage).clone();
             return Ok(
-                json!({"status":status,"items":items,"models":catalog,"transfer":*control_lock(&rt.transfer),"notice":*control_lock(&rt.notice),"space":fs2::available_space(&dir).unwrap_or(0),"root":db.root(),"gpuWorker":queue::gpu_available(),"processor":*control_lock(&rt.processor)}),
+                json!({"status":status,"items":items,"models":catalog,"recommendedModel":recommended_model,"vad":{"id":models::VAD_MODEL.id,"size":models::VAD_MODEL.size,"installed":vad_installed,"bytes":vad_bytes},"transfer":*control_lock(&rt.transfer),"notice":*control_lock(&rt.notice),"space":fs2::available_space(&dir).unwrap_or(0),"root":db.root(),"gpuWorker":gpu_ok,"processor":*control_lock(&rt.processor),"stage":stage}),
             );
         }
         "settings" => return Ok(cfg),
@@ -335,8 +366,23 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
         }
         "segments" => return db.segments(id, args["original"] == true),
         "edit" => db.publish(id, &args["lines"], true)?,
+        "rename_speaker" => {
+            let from = args["from"].as_str().unwrap_or("").trim();
+            let to = args["to"].as_str().unwrap_or("").trim();
+            ensure!(!from.is_empty() && !to.is_empty() && to.len() < 128 && !to.chars().any(char::is_control));
+            let mut lines = db.segments(id, false)?;
+            if let Some(arr) = lines.as_array_mut() {
+                for item in arr {
+                    if item["speaker"].as_str() == Some(from) {
+                        item["speaker"] = json!(to);
+                    }
+                }
+            }
+            db.publish(id, &lines, true)?;
+        }
         "rename" => db.rename(id, args["title"].as_str().unwrap_or(""))?,
-        "enqueue" => db.enqueue(id)?,
+        "enqueue" => db.enqueue_with_options(id, args["disableVocab"].as_bool())?,
+        "meeting_options" => db.set_disable_vocab(id, args["disableVocab"] == true)?,
         "delete" => {
             ensure!(args["confirmed"] == true);
             db.delete(id, args["audioOnly"] == true, false)?;
@@ -390,7 +436,7 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             }
         }
         "download" | "remove" => {
-            let m = models::model(args["model"].as_str().unwrap_or(""))?;
+            let m = models::model_or_vad(args["model"].as_str().unwrap_or(""))?;
             let mut transfer = control_lock(&rt.transfer);
             ensure!(transfer.is_empty());
             if action == "remove" {

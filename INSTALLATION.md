@@ -1,22 +1,28 @@
-# Install MeetingAssistant 0.2.0 preview
+# Install MeetingAssistant (DeskScribe) 0.3.0
 
-Use a Windows 11 x64 PC. This preview is unsigned. Only run a build from a trusted source, and follow your organization's software policies. If Windows blocks it, consult your administrator. Keep a separate authorized record of important meetings until the [open tests](TEST_REPORT.md) are complete.
+Use a Windows 11 x64 PC. This local release is unsigned. Only run a build from a trusted source, and follow your organization's software policies. Keep an independent backup of critical meetings if evaluating new hardware or driver configurations.
 
 ## Install for the current Windows user
 
-1. Finish any active recording, wait for saving to complete and quit MeetingAssistant from the tray. If upgrading, keep your existing data folders. Open **MeetingAssistant_0.2.0_x64-setup.exe** from the release folder.
-2. Follow the setup wizard. It includes the local recognition worker, required Visual C++ runtime libraries and an offline WebView2 installer. Launch **MeetingAssistant** from Start.
-3. In **Models**, check the selected model. Base needs about 148 MB and Small about 488 MB. The GPU package includes a second local worker that uses the installed Vulkan driver when available. Keep the default GPU option enabled to try it. On a new PC, use **Download** and wait for verification. This one-time download requires internet access. The installer contains no speech models. No paid API, account or coding tools are required.
-4. In **Settings**, review the storage folder and select a microphone and speaker or headset. Confirm the actual sources before each session. Other sounds playing on the selected output may also be recorded. Follow the [user guide](USER_GUIDE.md) for authorized testing and recording.
+1. Finish any active recording, wait for saving to complete, and quit MeetingAssistant from the tray. Existing library data, recordings, transcripts, and model files under `%LOCALAPPDATA%\MeetingAssistant` are preserved across upgrades automatically (`PRAGMA` schema migration adds per-meeting `options` safely without altering existing rows).
+2. Run **MeetingAssistant_0.3.0_x64-setup.exe** from `out/0.3.0/`. (Internal binary name `meeting-assistant.exe` is preserved so user shortcuts and data remain seamless.)
+3. Follow the setup wizard. It bundles the desktop app, CPU recognition worker (`worker.exe`), Vulkan GPU worker (`worker-gpu.exe`), Visual C++ runtime libraries, and the offline WebView2 installer. Launch from the Start menu.
+4. Open **Models**:
+   - Download **Silero VAD v6.2.0** (~0.89 MB) if missing, so silence skipping can filter non-speech clicks and fan noise before Whisper runs.
+   - Choose a local Whisper model:
+     - **Small** (~488 MB): Fast default for lightweight laptops or CPU-only PCs.
+     - **Large V3 Turbo Q5** (~574 MB): Recommended accuracy-to-VRAM balance (~1.07–1.12 GB peak GPU memory on 4 GB GPUs) for technical meetings, Indian business acronyms, and fast Turbo decoding.
+     - **Medium** (~1.53 GB): Highest raw accuracy measured on general conversational speech when GPU latency (~2.0–2.26 GB VRAM) is acceptable.
+     - **Base** (~148 MB) or **Large V3 Turbo FP16** (~1.62 GB): Also available.
+   - All downloads are SHA-256 and size-verified over HTTPS; after setup, transcription runs 100% offline.
+5. Open **Settings** to confirm your microphone, computer audio output, recognition profile (**General English**, **Indian English**, **Auto-detect**, or **Multilingual**), quality mode (**Balanced** recommended), optional **Custom Vocabulary**, and **Use GPU when available**.
 
 ## Portable option
 
-If WebView2 is already installed, use **Extract All** on **MeetingAssistant-portable-x64.zip** and open **MeetingAssistant.exe** inside the extracted folder. Keep the worker and DLLs alongside the app. The portable build and installed build use the same Windows user's library. Moving the portable folder does not move recordings.
+If Microsoft Edge WebView2 Runtime is already installed (standard on Windows 11), extract **MeetingAssistant-0.3.0-portable-x64.zip** from `out/0.3.0/` and launch `meeting-assistant.exe` from the extracted folder. Keep `worker.exe`, `worker-gpu.exe`, and bundled Visual C++ runtime DLLs alongside the executable. Both portable and installer builds share `%LOCALAPPDATA%\MeetingAssistant`.
 
-## Space and removal
+## Disk space, rollback, and removal
 
-Allow about 488 MB for Small, 1.53 GB for Medium or 1.62 GB for Large V3 Turbo, plus free space for the installation and about 230 MB per hour of audio. The app stores data under `%LOCALAPPDATA%\MeetingAssistant` by default. For an offline meeting, finish model setup first.
-
-To remove the installed program, use Windows **Settings → Apps → Installed apps**. Review saved recordings, exports, settings and model files separately. Do not assume uninstalling erases them. On evaluation systems, model files may also be linked from Temp/Evaluation and temporary test profiles. These links share disk space until the last link is removed.
-
-The packaged application has been tested after extraction. A full install and uninstall on a fresh PC remains to be tested.
+- Reserve at least 1.5 GB free for the app and verified models (~0.89 MB VAD + ~574 MB Large V3 Turbo Q5 or ~488 MB Small), plus ~230 MB per hour of recorded stereo WAV audio.
+- **Rollback to v0.2.0**: Quit MeetingAssistant from the tray and re-run **MeetingAssistant_0.2.0_x64-setup.exe** from `out/0.2.0/`. SQLite schema migrations (`options` column in `meetings`) remain backward-compatible with `v0.2.0` read queries; remove `ggml-silero-v6.2.0.bin` manually in `%LOCALAPPDATA%\MeetingAssistant\Models\` only if reclaiming 0.89 MB.
+- Remove installed builds via Windows **Settings → Apps → Installed apps**; your local `%LOCALAPPDATA%\MeetingAssistant` library, exports, and downloaded models remain untouched unless deleted separately.

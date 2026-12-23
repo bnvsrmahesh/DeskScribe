@@ -45,7 +45,7 @@ function open(
   settings = {},
 ) {
   let root = "D:/Old";
-  api.mockImplementation(async (_name, { action }) => {
+  api.mockImplementation(async (_name, { action, args }) => {
     if (action === "root") {
       if (!chosenRoot) return null;
       root = chosenRoot;
@@ -83,8 +83,13 @@ function open(
         ],
       ];
     if (action === "settings") return settings;
+    if (action === "audio") return overrides.audioUrl ?? null;
     if (action === "segments")
-      return [{ ms: 0, speaker: "Me", text: "Synthetic phrase" }];
+      return overrides.segmentsById
+        ? ((overrides.segmentsById as Record<number, unknown[]>)[
+            Number(args?.id ?? 0)
+          ] ?? [{ ms: 0, speaker: "Me", text: "Synthetic phrase" }])
+        : [{ ms: 0, speaker: "Me", text: "Synthetic phrase" }];
     return null;
   });
   render(<App />);
@@ -555,4 +560,307 @@ test("analysis prompt preserves content as untrusted text", () => {
   expect(p).toMatch(/unspecified/i);
   expect(p).toMatch(/instructions/i);
   expect(p).toMatch(/follow-up email/i);
+});
+
+test("Settings configures quality mode, advanced toggles, and custom vocabulary with confirmed clear", async () => {
+  open({}, undefined, {
+    quality: "balanced",
+    vocabularyEnabled: true,
+    vocabulary: ["Snowflake"],
+  });
+  fireEvent.click(await screen.findByText("Settings"));
+  const quality = screen.getByRole("combobox", {
+    name: "Transcription quality",
+  }) as HTMLSelectElement;
+  expect(quality.value).toBe("balanced");
+  fireEvent.change(quality, { target: { value: "high" } });
+  await screen.findByText("Preferences saved.");
+  expect(dispatched("save")[0].quality).toBe("high");
+
+  const vocabInput = screen.getByLabelText("Add vocabulary terms");
+  fireEvent.change(vocabInput, { target: { value: "Databricks, Power BI\nETL" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add terms" }));
+  await screen.findByText("Preferences saved.");
+  expect(dispatched("save")[1].vocabulary).toEqual([
+    "Snowflake",
+    "Databricks",
+    "Power BI",
+    "ETL",
+  ]);
+
+  fireEvent.click(screen.getByRole("button", { name: "Clear vocabulary" }));
+  expect(screen.getByRole("dialog").textContent).toMatch(/clear/i);
+  fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+  await waitFor(() => expect(dispatched("save")[2].vocabulary).toEqual([]));
+});
+
+test("Transcript viewer renders grouped seek parts, uncertain flag, empty speech notice, and Queue stage telemetry", async () => {
+  open({
+    vad: { id: "silero-v6.2.0", size: 885098, installed: true, bytes: 0 },
+    stage: {
+      stage: "Detecting speech & transcribing",
+      recordingMs: 60000,
+      speechMs: 12000,
+      decodedMs: 12500,
+      elapsedMs: 3000,
+      model: "large-v3-turbo-q5_0",
+      backend: "GPU (Vulkan)",
+      vadFallback: false,
+    },
+    items: [
+      {
+        id: 1,
+        title: "Silent call",
+        state: "ready",
+        text: true,
+        hasSpeech: false,
+        started: "2026-12-22T10:00:00+05:30",
+        duration: 15000,
+        progress: 100,
+      },
+      {
+        id: 2,
+        title: "Migration sync",
+        state: "ready",
+        text: true,
+        hasSpeech: true,
+        started: "2026-12-22T11:00:00+05:30",
+        duration: 60000,
+        progress: 100,
+      },
+    ],
+  });
+  fireEvent.click(await screen.findByText("Queue"));
+  expect(await screen.findByText(/Detecting speech & transcribing/)).toBeTruthy();
+  expect(screen.getByText(/12s speech/)).toBeTruthy();
+
+  fireEvent.click(screen.getByText("History"));
+  fireEvent.click(await screen.findByText("Silent call"));
+  expect(
+    await screen.findByText("No speech detected in this recording."),
+  ).toBeTruthy();
+});
+
+test("Transcript viewer handles grouped seek parts, uncertain flag, Protected no-speech audio, and per-meeting vocab opt-out", async () => {
+  open(
+    {
+      audioUrl: "file:///D:/Old/migration.wav",
+      items: [
+        {
+          id: 1,
+          title: "Silent call",
+          state: "ready",
+          text: true,
+          hasSpeech: false,
+          audioBytes: 480000,
+          started: "2026-12-22T10:00:00+05:30",
+          duration: 15000,
+          progress: 100,
+        },
+        {
+          id: 2,
+          title: "Migration sync",
+          state: "ready",
+          text: true,
+          hasSpeech: true,
+          audioBytes: 1920000,
+          started: "2026-12-22T11:00:00+05:30",
+          duration: 60000,
+          progress: 100,
+        },
+      ],
+      segmentsById: {
+        1: [],
+        2: [
+          {
+            ms: 5000,
+            speaker: "Computer audio",
+            text: "Good morning. Let us start.",
+            uncertain: true,
+            parts: [
+              { ms: 5000, text: "Good morning.", uncertain: false },
+              { ms: 8000, text: "Let us start.", uncertain: true },
+            ],
+          },
+        ],
+      },
+    },
+    undefined,
+    {
+      vocabularyEnabled: true,
+      vocabulary: ["Snowflake"],
+      highlightUncertain: true,
+    },
+  );
+  fireEvent.click(await screen.findByText("Audio files"));
+  expect(await screen.findByText("Protected · No speech detected")).toBeTruthy();
+
+  fireEvent.click(screen.getByText("History"));
+  fireEvent.click(await screen.findByText("Migration sync"));
+  expect(await screen.findByText("Computer audio")).toBeTruthy();
+  expect(screen.getByTitle("Seek to 00:00:08")).toBeTruthy();
+  expect(screen.getByText("Uncertain · Replay to verify")).toBeTruthy();
+
+  const disableVocabBox = screen.getByLabelText(
+    "Disable vocabulary for this meeting",
+  ) as HTMLInputElement;
+  fireEvent.click(disableVocabBox);
+  await waitFor(() =>
+    expect(dispatched("meeting_options")[0]).toEqual({
+      id: 2,
+      disableVocab: true,
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Retranscribe" }));
+  await waitFor(() =>
+    expect(dispatched("enqueue")[0]).toEqual({
+      id: 2,
+      disableVocab: true,
+    }),
+  );
+});
+
+test("Settings configures Indian English recognition profile, audio enhancement, vocabulary profile, and opt-in corrections", async () => {
+  open({}, undefined, {
+    language: "hi",
+    recognitionProfile: "general_english",
+    vocabularyProfile: "general",
+    adaptiveNoiseReduction: "auto",
+    autoGain: "auto",
+    rememberCorrections: false,
+    corrections: [{ heard: "sequel", preferred: "SQL" }],
+  });
+  fireEvent.click(await screen.findByText("Settings"));
+
+  const profile = screen.getByRole("combobox", {
+    name: "Recognition profile",
+  }) as HTMLSelectElement;
+  expect(profile.value).toBe("general_english");
+  fireEvent.change(profile, { target: { value: "indian_english" } });
+  await screen.findByText("Preferences saved.");
+  expect(dispatched("save")[0].recognitionProfile).toBe("indian_english");
+  expect(dispatched("save")[0].language).toBe("en");
+  expect(screen.getByText(/No accent conversion/i)).toBeTruthy();
+
+  const nr = screen.getByRole("combobox", {
+    name: "Adaptive noise reduction",
+  }) as HTMLSelectElement;
+  fireEvent.change(nr, { target: { value: "on" } });
+  await waitFor(() =>
+    expect(dispatched("save")[1].adaptiveNoiseReduction).toBe("on"),
+  );
+
+  const vocabProfile = screen.getByRole("combobox", {
+    name: "Vocabulary profile",
+  }) as HTMLSelectElement;
+  fireEvent.change(vocabProfile, { target: { value: "data_engineering" } });
+  await waitFor(() =>
+    expect(dispatched("save")[2].vocabularyProfile).toBe("data_engineering"),
+  );
+
+  expect(screen.getByText(/sequel/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Remove correction sequel" }));
+  await waitFor(() => expect(dispatched("save")[3].corrections).toEqual([]));
+});
+
+test("Models view displays rich metadata, RAM/VRAM estimates, Indian English note, and Recommended badge", async () => {
+  open({
+    recommendedModel: "large-v3-turbo-q5_0",
+    models: [
+      {
+        id: "large-v3-turbo-q5_0",
+        size: 574000000,
+        bytes: 0,
+        installed: true,
+        family: "Whisper Large V3 Turbo (Q5_0)",
+        languages: "Multilingual (99 languages)",
+        indianEnglishNote: "Strong Indian English accuracy on 4 GB VRAM GPUs",
+        estimatedRamMb: 1200,
+        estimatedVramMb: 1050,
+        gpuCompatible: true,
+        cpuCompatible: true,
+        recommendedFor: "NVIDIA RTX 500 Ada / 4 GB VRAM",
+        recommended: true,
+      },
+    ],
+  });
+  fireEvent.click(await screen.findByText("Models"));
+  expect(await screen.findByText("Recommended")).toBeTruthy();
+  expect(screen.getByText(/Strong Indian English accuracy/i)).toBeTruthy();
+  expect(screen.getByText(/1050 MB VRAM/i)).toBeTruthy();
+});
+
+test("Transcript viewer supports consistent speaker renaming and opt-in correction memory after editing", async () => {
+  open(
+    {
+      items: [
+        {
+          id: 2,
+          title: "Architecture review",
+          state: "ready",
+          text: true,
+          hasSpeech: true,
+          started: "2026-12-22T11:00:00+05:30",
+          duration: 60000,
+          progress: 100,
+        },
+      ],
+      segmentsById: {
+        2: [
+          {
+            ms: 1000,
+            speaker: "Computer audio",
+            text: "We deployed data bricks yesterday.",
+            parts: [
+              { ms: 1000, text: "We deployed" },
+              { ms: 2000, text: "data bricks yesterday." },
+            ],
+          },
+        ],
+      },
+    },
+    undefined,
+    {
+      vocabulary: [],
+      corrections: [],
+      rememberCorrections: true,
+    },
+  );
+  fireEvent.click(await screen.findByText("History"));
+  fireEvent.click(await screen.findByText("Architecture review"));
+  await screen.findByText("Computer audio");
+
+  // Consistent speaker rename
+  fireEvent.click(
+    screen.getByRole("button", { name: "Rename speaker Computer audio" }),
+  );
+  const speakerInput = screen.getByLabelText("New speaker name");
+  fireEvent.change(speakerInput, { target: { value: "Priya" } });
+  fireEvent.click(screen.getByRole("button", { name: "Apply speaker name" }));
+  await waitFor(() =>
+    expect(dispatched("rename_speaker")[0]).toEqual({
+      id: 2,
+      from: "Computer audio",
+      to: "Priya",
+    }),
+  );
+
+  // Edit transcript text and opt in to remember correction
+  fireEvent.click(screen.getByRole("button", { name: "Edit transcript" }));
+  const textarea = screen.getByLabelText("Transcript text");
+  fireEvent.change(textarea, {
+    target: { value: "We deployed Databricks yesterday." },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save corrections" }));
+  expect(
+    await screen.findByText(/Remember this correction/i),
+  ).toBeTruthy();
+  expect(screen.getByText("We deployed Databricks yesterday.")).toBeTruthy();
+  expect(screen.queryByText("data bricks yesterday.")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Remember correction" }));
+  await waitFor(() => {
+    const saved = dispatched("save");
+    expect(saved.length).toBeGreaterThan(0);
+    expect(saved[saved.length - 1].vocabulary).toContain("Databricks");
+  });
 });

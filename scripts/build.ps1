@@ -70,6 +70,10 @@ foreach($name in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll'){
 }
 npm.cmd run tauri -- bundle --bundles nsis --config $bundle
 if($LASTEXITCODE){throw 'Packaging failed'}
-pwsh -NoProfile -File scripts/privacy.ps1 -Mode Tree
+if(Get-Command pwsh -ErrorAction SilentlyContinue){
+ pwsh -NoProfile -File scripts/privacy.ps1 -Mode Tree
+}else{
+ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/privacy.ps1 -Mode Tree
+}
 if($LASTEXITCODE){throw 'Privacy review failed'}
 

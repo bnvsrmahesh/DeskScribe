@@ -1,13 +1,15 @@
 use crate::{
     audio::Recorder,
+    jobs,
     library::{JobChunk, Library},
-    models::model,
+    models::{VAD_MODEL, model, verify},
 };
 use crate::{
     control_lock,
     policy::{notice, public_message},
 };
 use anyhow::{Result, ensure};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,8 +17,22 @@ use std::{
     os::windows::{fs::OpenOptionsExt, process::CommandExt},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageInfo {
+    pub stage: String,
+    pub recording_ms: u64,
+    pub speech_ms: u64,
+    pub decoded_ms: u64,
+    pub elapsed_ms: u64,
+    pub model: String,
+    pub backend: String,
+    pub vad_fallback: bool,
+}
+
 #[derive(Default)]
 pub struct Runtime {
     pub preferences: Mutex<()>,
@@ -25,8 +41,10 @@ pub struct Runtime {
     pub notice: Mutex<String>,
     pub worker: Mutex<Option<Child>>,
     pub processor: Mutex<String>,
+    pub stage: Mutex<StageInfo>,
     interrupted: std::sync::atomic::AtomicBool,
 }
+
 impl Runtime {
     pub fn active(&self) -> bool {
         control_lock(&self.recorder).active()
@@ -42,10 +60,15 @@ impl Runtime {
             let _ = p.kill();
         }
     }
+    fn set_stage(&self, stage: &str) {
+        control_lock(&self.stage).stage = stage.into();
+    }
 }
+
 fn can_transcribe(recording: bool, cfg: &Value) -> bool {
     !recording || cfg["background"] == true
 }
+
 pub async fn process(db: Arc<Library>, rt: Arc<Runtime>) {
     loop {
         tokio::time::sleep(Duration::from_millis(900)).await;
@@ -85,8 +108,10 @@ pub async fn process(db: Arc<Library>, rt: Arc<Runtime>) {
         }
         cleanup(&rt);
         control_lock(&rt.processor).clear();
+        *control_lock(&rt.stage) = StageInfo::default();
     }
 }
+
 fn cleanup(rt: &Runtime) {
     let child = control_lock(&rt.worker).take();
     if let Some(mut child) = child {
@@ -94,6 +119,7 @@ fn cleanup(rt: &Runtime) {
         let _ = child.wait();
     }
 }
+
 pub fn gpu_available() -> bool {
     std::env::current_exe().is_ok_and(|p| p.with_file_name("worker-gpu.exe").is_file())
         && std::env::var_os("SystemRoot").is_some_and(|p| {
@@ -102,6 +128,7 @@ pub fn gpu_available() -> bool {
                 .is_file()
         })
 }
+
 fn with_fallback<T>(
     rt: &Runtime,
     cfg: &Value,
@@ -110,7 +137,9 @@ fn with_fallback<T>(
 ) -> Result<T> {
     let gpu = available && cfg["gpu"] != false;
     if gpu {
-        *control_lock(&rt.processor) = "GPU (Vulkan)".into();
+        let label = "GPU (Vulkan)".to_string();
+        *control_lock(&rt.processor) = label.clone();
+        control_lock(&rt.stage).backend = label;
         let result = run(true);
         if result.is_ok() || rt.interrupted(cfg) {
             return result;
@@ -118,18 +147,30 @@ fn with_fallback<T>(
         cleanup(rt);
     }
     ensure!(!rt.interrupted(cfg));
-    *control_lock(&rt.processor) = if gpu { "CPU (GPU unavailable)" } else { "CPU" }.into();
+    let label = if gpu {
+        "CPU (GPU unavailable)"
+    } else {
+        "CPU"
+    }
+    .to_string();
+    *control_lock(&rt.processor) = label.clone();
+    control_lock(&rt.stage).backend = label;
     run(false)
 }
+
 fn transcribe(db: &Library, rt: &Runtime, id: i64, cfg: &Value) -> Result<()> {
+    rt.set_stage("Analyzing audio");
     let result = with_fallback(rt, cfg, gpu_available(), |gpu| {
         recognize(db, rt, id, cfg, gpu)
     })?;
+    rt.set_stage("Saving results");
     db.publish(id, &result, false)
         .map_err(|_| notice("Unable to save the transcript. Check disk space and folder access."))
 }
+
 fn recognize(db: &Library, rt: &Runtime, id: i64, cfg: &Value, gpu: bool) -> Result<Value> {
     ensure!(!rt.interrupted(cfg));
+    rt.set_stage("Loading model");
     let name = if gpu { "worker-gpu.exe" } else { "worker.exe" };
     let mut child = Command::new(std::env::current_exe()?.with_file_name(name))
         .creation_flags(0x08000000)
@@ -164,6 +205,8 @@ fn recognize(db: &Library, rt: &Runtime, id: i64, cfg: &Value, gpu: bool) -> Res
 }
 
 const CHUNK: u64 = 64000 * 28;
+const PRE_ROLL: u64 = 64000 * 2;
+const LOOKAHEAD: u64 = 64000 * 2;
 
 fn run_chunks(
     db: &Library,
@@ -191,19 +234,89 @@ fn run_chunks(
         len < u32::MAX as u64 - 36 && head == crate::timeline::header(len as u32),
         notice(INVALID)
     );
+
+    let started_at = Instant::now();
     let m = model(cfg["model"].as_str().unwrap_or("small"))?;
+    let recognition_profile = cfg["recognitionProfile"]
+        .as_str()
+        .unwrap_or("general_english");
     let language = cfg["language"].as_str().unwrap_or("en");
+    let quality = cfg["quality"].as_str().unwrap_or("balanced");
+    let skip_silence = cfg["skipSilence"] != false;
+    let dedupe_echo = cfg["dedupeEcho"] != false;
+    let highlight_uncertain = cfg["highlightUncertain"] != false;
+    let adaptive_nr = cfg["adaptiveNoiseReduction"].as_str().unwrap_or("auto");
+    let auto_gain = cfg["autoGain"].as_str().unwrap_or("auto");
+    let vocab_profile = cfg["vocabularyProfile"].as_str().unwrap_or("general");
+    let vocab_enabled = cfg["vocabularyEnabled"] != false;
+    let disable_vocab =
+        !vocab_enabled || db.job_options(id).ok().is_some_and(|o| o["disableVocab"] == true);
+    let mut custom_vocab: Vec<String> = cfg["vocabulary"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    if cfg["rememberCorrections"] == true {
+        if let Some(corr) = cfg["corrections"].as_array() {
+            for item in corr {
+                if let Some(term) = item["preferred"].as_str().or_else(|| item["to"].as_str()) {
+                    custom_vocab.push(term.to_string());
+                }
+            }
+        }
+    }
+    let vocab: Vec<String> = if disable_vocab {
+        Vec::new()
+    } else {
+        crate::profiles::merged_vocabulary(vocab_profile, &custom_vocab, 40)
+    };
+
+    let vad_path = db.home.join("Models").join(VAD_MODEL.file());
+    let vad_hash = if skip_silence
+        && vad_path.is_file()
+        && verify(&vad_path, &VAD_MODEL).unwrap_or(false)
+    {
+        VAD_MODEL.hash
+    } else {
+        "none"
+    };
+    if skip_silence && vad_hash == "none" {
+        *control_lock(&rt.notice) =
+            "Speech detector unavailable; using amplitude fallback.".into();
+    }
+
+    {
+        let mut s = control_lock(&rt.stage);
+        s.recording_ms = len / 64;
+        s.model = m.id.into();
+        s.vad_fallback = skip_silence && vad_hash == "none";
+    }
+
     let modified = meta
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
-    // Bind each result to its precise input, position and inference format.
+    let vocab_json = serde_json::to_string(&vocab)?;
+    // Bind each result to its precise input, position, profile, preprocessing and inference format.
     let fingerprint = Sha256::new()
-        .chain_update(b"chunk-v1")
+        .chain_update(b"chunk-v3")
         .chain_update(m.hash)
+        .chain_update(vad_hash)
+        .chain_update(recognition_profile)
         .chain_update(language)
+        .chain_update(quality)
+        .chain_update(adaptive_nr)
+        .chain_update(auto_gain)
+        .chain_update(vocab_profile)
+        .chain_update([
+            u8::from(skip_silence),
+            u8::from(dedupe_echo),
+            u8::from(highlight_uncertain),
+            u8::from(disable_vocab),
+        ])
+        .chain_update(&vocab_json)
         .chain_update(len.to_le_bytes())
         .chain_update(modified.to_le_bytes());
+
     let digest = |end: u64, bytes: &[u8], response: &str| {
         fingerprint
             .clone()
@@ -213,8 +326,9 @@ fn run_chunks(
             .finalize()
             .to_vec()
     };
+
     let mut done = 0;
-    let mut result = vec![];
+    let mut result: Vec<Value> = vec![];
     for chunk in db.chunks(id)? {
         ensure!(!rt.interrupted(cfg));
         let n = (len - done).min(CHUNK);
@@ -230,23 +344,65 @@ fn run_chunks(
             audio.seek(SeekFrom::Start(44))?;
             break;
         }
-        result.extend(serde_json::from_str::<Vec<Value>>(&chunk.content)?);
+        let saved: Vec<Value> = serde_json::from_str(&chunk.content)?;
+        jobs::dedupe_boundary_into(&mut result, saved);
         done = chunk.done;
     }
     ensure!(!rt.interrupted(cfg));
+
     writeln!(
         send,
         "{}",
-        json!({"models":db.home.join("Models"),"id":m.id,"threads":cfg["threads"],"language":language,"offsetMs":done / 64})
+        json!({
+            "models": db.home.join("Models"),
+            "id": m.id,
+            "vadId": VAD_MODEL.id,
+            "threads": cfg["threads"],
+            "recognitionProfile": recognition_profile,
+            "language": language,
+            "quality": quality,
+            "skipSilence": skip_silence,
+            "suppressNst": true,
+            "dedupeEcho": dedupe_echo,
+            "highlightUncertain": highlight_uncertain,
+            "adaptiveNoiseReduction": adaptive_nr,
+            "autoGain": auto_gain,
+            "vocab": vocab,
+            "disableVocab": disable_vocab,
+            "framed": true,
+            "structured": true,
+            "offsetMs": done / 64
+        })
     )?;
+
     while done < len {
         ensure!(!rt.interrupted(cfg));
-        let n = (len - done).min(CHUNK) as u32;
-        let mut buf = vec![0; n as usize];
-        audio.read_exact(&mut buf)?;
-        send.write_all(&n.to_le_bytes())?;
-        send.write_all(&buf)?;
+        rt.set_stage(if skip_silence {
+            "Detecting speech & transcribing"
+        } else {
+            "Transcribing"
+        });
+        let n = (len - done).min(CHUNK);
+        let mut core_buf = vec![0; n as usize];
+        audio.seek(SeekFrom::Start(44 + done))?;
+        audio.read_exact(&mut core_buf)?;
+
+        let read_start = done.saturating_sub(PRE_ROLL);
+        let read_end = (done + n + LOOKAHEAD).min(len);
+        let send_len = (read_end - read_start) as u32;
+        let pre_roll_ms = ((done - read_start) / 64) as u32;
+        let valid_ms = ((done + n - read_start) / 64) as u32;
+
+        let mut payload = vec![0; send_len as usize];
+        audio.seek(SeekFrom::Start(44 + read_start))?;
+        audio.read_exact(&mut payload)?;
+
+        send.write_all(&send_len.to_le_bytes())?;
+        send.write_all(&pre_roll_ms.to_le_bytes())?;
+        send.write_all(&valid_ms.to_le_bytes())?;
+        send.write_all(&payload)?;
         send.flush()?;
+
         let mut response = String::new();
         ensure!(
             recv.read_line(&mut response)? > 0 && response.ends_with('\n'),
@@ -254,8 +410,23 @@ fn run_chunks(
                 "Worker stopped unexpectedly. Check memory and reinstall the selected model if this repeats."
             )
         );
-        let lines: Vec<Value> = serde_json::from_str(&response)?;
-        let until = (done + n as u64) / 64;
+        let parsed: Value = serde_json::from_str(&response)?;
+        let lines: Vec<Value> = if let Some(arr) = parsed.as_array() {
+            arr.clone()
+        } else {
+            let stats = &parsed["stats"];
+            let mut st = control_lock(&rt.stage);
+            st.speech_ms += stats["speechMs"].as_u64().unwrap_or(0);
+            st.decoded_ms += stats["decodedMs"].as_u64().unwrap_or(0);
+            st.elapsed_ms = started_at.elapsed().as_millis() as u64;
+            if stats["vadFallback"] == true {
+                st.vad_fallback = true;
+            }
+            serde_json::from_value(parsed["segments"].clone())?
+        };
+
+        let until = (done + n) / 64;
+        let max_end = read_end / 64;
         for line in &lines {
             let start = line["ms"]
                 .as_u64()
@@ -264,24 +435,34 @@ fn run_chunks(
                 (done / 64..until).contains(&start)
                     && line["end"]
                         .as_u64()
-                        .is_some_and(|end| (start..=until).contains(&end)),
+                        .is_some_and(|end| (start..=max_end).contains(&end)),
                 notice("Unexpected timestamps. Check the worker installation and retry.")
             );
         }
-        result.extend(lines);
-        done += n as u64;
+
+        let stored_json = serde_json::to_string(&lines)?;
+        jobs::dedupe_boundary_into(&mut result, lines);
+        done += n;
         db.checkpoint(
             id,
             len,
             Some(JobChunk {
                 done,
-                digest: digest(done, &buf, &response),
-                content: response,
+                digest: digest(done, &core_buf, &stored_json),
+                content: stored_json,
             }),
         )?;
     }
     send.write_all(&0u32.to_le_bytes())?;
-    Ok(Value::Array(result))
+    rt.set_stage("Combining transcript");
+    let mut cleaned = jobs::clean_segments(result);
+    if dedupe_echo {
+        jobs::merge(&mut cleaned);
+    } else {
+        cleaned.sort_by_key(|v| (v["ms"].as_u64(), v["source"].as_u64()));
+    }
+    let final_lines = jobs::merge_paragraphs(cleaned);
+    Ok(Value::Array(final_lines))
 }
 
 #[cfg(test)]
@@ -368,9 +549,13 @@ mod tests {
         let mut split = sent.splitn(2, |&b| b == b'\n');
         let config: Value = serde_json::from_slice(split.next().unwrap()).unwrap();
         assert_eq!(config["offsetMs"], 56000);
+        assert_eq!(config["framed"], true);
         let payload = split.next().unwrap();
-        assert_eq!(payload.len(), 4 + 64000 * 4 + 4);
-        assert_eq!(payload[4], 23);
+        // 12-byte framed header (len + preRollMs + validMs) + 2s pre-roll + 4s tail + 4-byte EOF.
+        assert_eq!(payload.len(), 12 + 64000 * 6 + 4);
+        assert_eq!(u32::from_le_bytes(payload[4..8].try_into().unwrap()), 2000);
+        assert_eq!(u32::from_le_bytes(payload[8..12].try_into().unwrap()), 6000);
+        assert_eq!(payload[12 + 64000 * 2], 23);
         assert_eq!(
             lines,
             json!([
@@ -456,5 +641,25 @@ mod tests {
         assert!(!can_transcribe(true, &json!({"background":false})));
         assert!(can_transcribe(true, &json!({"background":true})));
         assert!(can_transcribe(false, &json!({})));
+    }
+
+    #[test]
+    fn quality_or_vocabulary_changes_invalidate_incompatible_checkpoints() {
+        for cfg in [
+            json!({"quality":"high"}),
+            json!({"vocabulary":["Databricks"],"vocabularyEnabled":true}),
+            json!({"skipSilence":false}),
+        ] {
+            let (_temp, db, id) = fixture();
+            interrupted(&db, id);
+            db.requeue(id).unwrap();
+            assert_eq!(db.claim().unwrap(), Some(id));
+            let mut sent = Vec::new();
+            assert!(run_chunks(&db, &Runtime::default(), id, &cfg, &mut sent, &b""[..]).is_err());
+            let config: Value =
+                serde_json::from_slice(sent.split(|&b| b == b'\n').next().unwrap()).unwrap();
+            assert_eq!(config["offsetMs"], 0);
+            assert_eq!(db.list("").unwrap()[0]["progress"], 0);
+        }
     }
 }

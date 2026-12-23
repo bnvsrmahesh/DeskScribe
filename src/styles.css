@@ -449,6 +449,45 @@ section {
   margin-bottom: 5px;
   color: var(--dim);
 }
+.part-seek {
+  display: inline;
+  user-select: none;
+  border: 0;
+  background: var(--wash);
+  color: var(--blue);
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  margin-right: 4px;
+}
+.uncertain-span {
+  text-decoration: underline wavy var(--danger);
+  text-underline-offset: 4px;
+}
+.uncertain-flag {
+  color: var(--danger);
+  margin-top: 4px;
+}
+.vocab-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+.vocab-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--page);
+  border: 1px solid var(--rule);
+  font-size: 13px;
+}
+.vocab-chip svg {
+  width: 14px;
+  height: 14px;
+}
 textarea {
   width: 100%;
   min-height: 100px;

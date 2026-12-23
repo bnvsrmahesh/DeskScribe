@@ -62,6 +62,9 @@ fn validates_preferences_and_actions() {
     assert!(
         validate(&json!({"threads":3,"language":"en","shortcuts":["Ctrl+M","Ctrl+M"]})).is_err()
     );
+    assert!(validate(&json!({"threads":3,"language":"en","model":"small","quality":"balanced","skipSilence":true,"dedupeEcho":true,"highlightUncertain":true,"vocabularyEnabled":true,"vocabulary":["Snowflake","Power BI"]})).is_ok());
+    assert!(validate(&json!({"threads":3,"language":"en","model":"small","quality":"ultra"})).is_err());
+    assert!(validate(&json!({"threads":3,"language":"en","model":"small","vocabulary":[123]})).is_err());
     assert!(!can_start("saving"));
     assert!(!can_start("recording"));
     assert!(can_start(""));

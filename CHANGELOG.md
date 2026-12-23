@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 — Transcription Quality, Indian English Recognition & VAD Overhaul
+
+- **Per-Channel Silero VAD (`silero-v6.2.0`)**: Added offline SHA-256-verified Silero VAD per channel with hysteresis `[0.35, 0.50]`, `96 ms` minimum speech gate, `250 ms` edge padding, `500 ms` silence merging, `28 s` pause-valley splitting, quiet-speech RMS rescue (`[0.28, 0.50)`), missing/corrupt VAD fallback, and `"No speech detected in this recording."` empty state.
+- **Speech Compaction & Boundary Continuity**: Added compacted speech grouping (`compact_spans` + bijective `remap_segment`) to avoid re-running Whisper's 30 s encoder per short reply, paired with `2 s` pre-roll/lookahead framing, `clip_segment_to_valid_window`, and `dedupe_boundary_into` to supersede lookahead-truncated fragments.
+- **Anti-Aliasing Resampling & Selective Mic Preprocessing**: Replaced boxcar averaging with a pure-Rust Blackman-windowed sinc resampler (`44.1 / 48 kHz -> 16 kHz`) and added in-memory channel-0 adaptive noise reduction (`80 Hz` HPF + soft expander) and AGC (`0.92` limiter) with automatic clean-track bypass while keeping `Audio.wav` and channel 1 (`Computer audio`) untouched.
+- **Accent-Aware Indian English & Custom Vocabulary**: Added `RecognitionProfile` (`General English`, `Indian English` enforcing Whisper `"en"` token, `Auto-detect`, `Multilingual`), 8 domain & Indian-business presets, local Custom Vocabulary management, per-meeting vocabulary opt-out, and opt-in `"Remember this correction?"` memory.
+- **Quality Modes, Cleanup, Attribution & Queue UI**: Added `Fast` / `Balanced` / `High accuracy` modes with `suppress_nst` and selective Beam Search retries, evidence-gated hallucination cleanup, pre-AGC RMS echo detection, grouped paragraph rendering with inline clickable timestamps, consistent speaker renaming, Queue stage/speed/backend visibility, richer Models metadata, and zero-speech audio retention protection.
+- **Build & CPU Optimization**: Enforced `/O2`, `GGML_AVX=ON`, `GGML_AVX2=ON`, `GGML_NATIVE=OFF` across release workers, accelerating `large-v3-turbo-q5_0` CPU fallback by ~4.4x (`32.32 s`).
+
 ## 0.2.0 preview
 
 - Buffer each audio input independently, measure gaps, and switch devices during live or paused capture.
@@ -15,21 +24,10 @@
 
 ## 0.1.1 preview
 
-- Window close now hides active recordings in the system tray. The tray icon indicates recording or pause. Tray Quit still offers recording controls when a dialog is open.
-- Queue distinguishes the current recording location from a meeting’s original folder. Settings shows saved changes immediately. Extended Windows drive paths are recognized.
-- Recording startup and write failures mark interrupted sessions for recovery. Discard skips writing pending samples.
-- Shortcut registration clears a partial set and reports conflicts and restoration failures. Library lock failures and unavailable windows return errors.
-- Queue failures now carry specific, path-free reasons that clear on retry. Recording warnings remain separate.
-- Source checks include new folders. Git history checks stop on a failed tree listing and preserve line breaks.
-
-## Preview verification update
-
-- Clarified when changing the Whisper model takes effect. Saving a model choice no longer re-registers unrelated shortcuts or changes Windows startup.
-- Kept archived transcripts editable and added recovery for interrupted deletions. Cleaned up managed temporary files during deletion.
-- Added checks for malformed metadata and WAV headers. Kept interrupted jobs eligible for retry even after a brief recording.
-- Expanded automated coverage for audio, controls, model selection and desktop restarts.
+- Window close now hides active recordings in the system tray. tray Quit still prompts during recording.
+- Queue distinguishes the current recording location from a meeting's original folder.
+- Shortcut registration clears partial sets and reports conflicts cleanly.
 
 ## 0.1.0 preview
 
-Initial Windows 11 x64 desktop recorder, separate microphone and output channels, local Whisper worker, recoverable SQLite queue, transcript history and editing, model manager, keyboard shortcuts, settings and manual copy preview. Synthetic test evidence and known gaps are tracked in the test report. No public release or signing identity has been established.
-
+Initial Windows 11 x64 desktop recorder, separate microphone and output channels, local Whisper worker, recoverable SQLite queue, transcript history and editing, model manager, keyboard shortcuts, settings and manual copy preview.

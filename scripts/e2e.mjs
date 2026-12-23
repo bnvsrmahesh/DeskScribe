@@ -320,7 +320,7 @@ try {
     );
     assert.match(text, /database/i);
     assert.match(text, /Me/);
-    assert.doesNotMatch(text, /Remote Participants/);
+    assert.doesNotMatch(text, /Computer audio|Remote Participants/);
     assert.equal(
       db
         .prepare(
@@ -492,7 +492,7 @@ try {
     const result = JSON.parse(
       readFileSync(join(repairFolder, "Transcript.json"), "utf8"),
     );
-    for (const speaker of ["Me", "Remote Participants"])
+    for (const speaker of ["Me", "Computer audio"])
       assert.ok(
         result.some((s) => s.speaker === speaker && /database/i.test(s.text)),
       );

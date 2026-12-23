@@ -86,8 +86,61 @@ pub fn switch_target(args: &Value, devices: &Value) -> Result<(usize, String)> {
     Ok((channel, device.into()))
 }
 pub fn validate(p: &Value) -> Result<()> {
-    for key in ["autoDelete", "background", "gpu"] {
+    for key in [
+        "auto",
+        "autoDelete",
+        "background",
+        "gpu",
+        "skipSilence",
+        "dedupeEcho",
+        "highlightUncertain",
+        "vocabularyEnabled",
+        "rememberCorrections",
+        "startup",
+    ] {
         ensure!(p.get(key).is_none_or(Value::is_boolean));
+    }
+    if let Some(q) = p.get("quality") {
+        ensure!(matches!(q.as_str(), Some("fast" | "balanced" | "high")));
+    }
+    if let Some(rp) = p.get("recognitionProfile") {
+        ensure!(matches!(
+            rp.as_str(),
+            Some("general_english" | "indian_english" | "auto_detect" | "multilingual")
+        ));
+    }
+    if let Some(vp) = p.get("vocabularyProfile") {
+        ensure!(
+            vp.as_str()
+                .is_some_and(crate::profiles::is_valid_vocabulary_profile),
+            notice("Choose a supported vocabulary profile.")
+        );
+    }
+    for mode_key in ["adaptiveNoiseReduction", "autoGain"] {
+        if let Some(m) = p.get(mode_key) {
+            ensure!(matches!(m.as_str(), Some("off" | "auto" | "on")));
+        }
+    }
+    if let Some(corr) = p.get("corrections") {
+        crate::profiles::validate_corrections(corr)?;
+    }
+    if let Some(vocab) = p.get("vocabulary") {
+        let list = vocab
+            .as_array()
+            .ok_or_else(|| notice("Vocabulary must be a list of words or phrases."))?;
+        ensure!(
+            list.len() <= 200,
+            notice("Keep custom vocabulary to 200 entries or fewer.")
+        );
+        for item in list {
+            let word = item
+                .as_str()
+                .ok_or_else(|| notice("Vocabulary entries must be text."))?;
+            ensure!(
+                word.len() <= 64 && !word.chars().any(char::is_control),
+                notice("Vocabulary entries must be short single-line terms.")
+            );
+        }
     }
     if p.get("retention").is_some() || p["autoDelete"] == true {
         ensure!(

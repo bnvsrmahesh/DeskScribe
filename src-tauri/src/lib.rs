@@ -4,9 +4,12 @@ pub mod jobs;
 pub mod library;
 pub mod models;
 pub mod policy;
+pub mod preprocess;
+pub mod profiles;
 pub mod queue;
 pub mod retention;
 pub mod timeline;
+pub mod vad;
 
 // Access to simple status/control values must remain available for stop and cleanup.
 // Database transactions take a separate, fallible lock.

@@ -30,6 +30,7 @@ pub fn preview(db: &Library, days: u64, now: DateTime<Utc>) -> Result<Vec<Value>
     candidates.retain(|m| {
         m["state"] == "ready"
             && m["text"] == true
+            && m["hasSpeech"] == true
             && m["started"]
                 .as_str()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())

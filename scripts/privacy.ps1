@@ -46,16 +46,30 @@ if($Mode -in 'Staged','History'){
    $items=Get-SourceFiles $PWD.Path
    $Directory='.'
  } else {$items=Get-ChildItem $Directory -Recurse -File}
- foreach ($item in $items) {
+ function Get-RelPath([string]$Base,[string]$Target){
+ if([IO.Path].GetMethod('GetRelativePath',[type[]]@([string],[string]))){
+  return [IO.Path]::GetRelativePath($Base,$Target)
+ }
+ $b=$Base.TrimEnd('\','/')
+ if($Target.StartsWith($b,[StringComparison]::OrdinalIgnoreCase)){
+  return $Target.Substring($b.Length).TrimStart('\','/')
+ }
+ return $Target
+}
+foreach ($item in $items) {
    $bytes=[IO.File]::ReadAllBytes($item.FullName)
-   Assert-Clean ([IO.Path]::GetRelativePath($PWD.Path,$item.FullName)) ([Text.Encoding]::UTF8.GetString($bytes))
+   Assert-Clean (Get-RelPath $PWD.Path $item.FullName) ([Text.Encoding]::UTF8.GetString($bytes))
    if ($Mode -eq 'Release'){Assert-Clean '' ([Text.Encoding]::Unicode.GetString($bytes))}
  }
 }
 if(!(Get-Command gitleaks -ErrorAction SilentlyContinue)){throw 'Install Gitleaks first'}
-if($Mode -eq 'History'){gitleaks git --redact --log-opts='--all' . *> $null}
-elseif($Mode -eq 'Staged'){gitleaks git --redact --staged . *> $null}
-elseif($Mode -eq 'Tree'){gitleaks dir --redact --config scripts/source-scan.toml $Directory *> $null}
-else{gitleaks dir --redact $Directory *> $null}
+$prevErr=$ErrorActionPreference
+$ErrorActionPreference='Continue'
+try{
+ if($Mode -eq 'History'){& gitleaks git --redact --log-opts='--all' . 2>&1 | Out-Null}
+ elseif($Mode -eq 'Staged'){& gitleaks git --redact --staged . 2>&1 | Out-Null}
+ elseif($Mode -eq 'Tree'){& gitleaks dir --redact --config scripts/source-scan.toml $Directory 2>&1 | Out-Null}
+ else{& gitleaks dir --redact $Directory 2>&1 | Out-Null}
+}finally{$ErrorActionPreference=$prevErr}
 if($LASTEXITCODE){throw 'Gitleaks found a potential secret or failed. Details withheld.'}
 "Passed $Mode privacy scan"

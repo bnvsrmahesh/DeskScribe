@@ -1,20 +1,19 @@
-# Privacy audit | Windows preview 0.1.2
+# Privacy Audit — DeskScribe v0.3.0
 
-## Scope and outcome
+## Scope and Outcome
 
-Local checks covered source candidates, the UI build, portable files, unpacked installer and installer binary. Only synthetic speech was used. No source was uploaded to a scanning service. This review does not guarantee that the app is free of security defects or that all computer traffic stays offline.
+Local privacy, leakage, and package-contents checks covered the `.worktrees/v0.3.0` source tree, frontend bundle (`dist/`), portable `v0.3.0` directory (`Portable030`), unpacked NSIS setup payload (`Unpacked030`), source archive (`MeetingAssistant-0.3.0-source.zip`), and NSIS installer (`MeetingAssistant_0.3.0_x64-setup.exe`). Only synthetic fixtures and CC-BY-4.0 public `MonsoonASR` test samples cached strictly outside the repo under `%LOCALAPPDATA%\MeetingAssistant\Temp\Evaluation\` were used.
 
-- **Repository** — Build directories, private settings, credentials, models, recordings, databases and logs are ignored. The local pre-commit hook runs the staged gate. The [check instructions](SECURITY.md) cover the working tree, index, history and releases. Use Gitleaks on PATH. Scanner output is suppressed on matches.
-- **Identity** — Effective author and committer settings were checked without displaying their values. The configured email could identify the developer. Neither identity was changed. No commits exist, so a history check is inapplicable. Before a first commit, approve a public alias and the intended account's noreply address and configure them only for this repository. No remote publication occurred.
-- **Checks** — Synthetic privacy tests cover forbidden file types, paths, example tokens and a permitted lockfile. The working-tree Gitleaks configuration excludes compiler caches, dependencies, Git internals and local development scratch. Initial findings in generated Rust metadata were isolated from release inputs. Default Gitleaks rules remain in effect for the staged, history and release modes.
-- **Release** — Earlier native outputs contained a local build path. The build now trims native and Rust source paths. A stale installer also failed the synthetic profile check. It was replaced and retested. The final extracted application differs from the portable executable only at the three-byte Tauri installer tag. The worker is byte-identical. The embedded WebView2 installer's Microsoft signature validated. The app and setup are unsigned.
-- **Contents** — The 12 unpacked setup entries comprise the app, worker, three Visual C++ libraries, WebView2 installer, uninstaller and five setup resources. The portable directory now contains only the same five app and runtime files. No runtime models, meetings, logs, database, private configuration or debug symbols were present in either manifest. A streaming UTF-8 and UTF-16LE check of 21 files including the frontend build and setup binary found no local account, profile or host markers. Binary scans have limited visibility into compressed resources.
-- **Network observations** — During the 0.1.0 synthetic desktop run, 18 samples of established TCP connections from the native application and its worker showed zero non-loopback connections. The worker was present for 13 samples. Observations were filtered by executable location and counted without storing addresses. This excludes WebView2 subprocesses, UDP, brief connections between samples and the separate user-initiated model download test. Packet-level verification remains open.
-- **Dependencies** — npm production audit reported no known vulnerabilities. A local comparison against the public OSV crates.io catalog found no exact enumerated affected-version matches for the checked Windows graph. Version ranges and complete transitive licensing still need review. See [third-party information](THIRD_PARTY.md).
-- **Open items** — Inspect a clean install, uninstall and runtime network behavior in a controlled Windows environment. Verify clipboard exclusions, native permissions, application data retention and deletion. Test hardware only with permission. Avoid publishing any working directory, build cache or test profile.
-
-## Reproduce
-
-The privacy self-test, working tree, frontend release, portable release and staged checks passed locally. The staged check used a temporary index containing the source candidates and a separate object directory. The real index stayed empty. The source ZIP was generated from the scanned tree.
-
-Use the commands in [Security](SECURITY.md). Extract the installer into a new directory without running setup. Run `node scripts/audit-release.mjs dist out/MeetingAssistant <unpacked-directory> src-tauri/target/release/bundle/nsis`. Compare the installer payload with the tested portable files and inspect the setup resources and signatures. Repeat the isolated [desktop test](TEST_REPORT.md) on the extracted executable. Keep private paths and scan matches out of reports.
+- **Repository & Git Safety** — Build artifacts, recordings, transcripts, SQLite databases, custom vocabulary, local settings, models, and temporary evaluation datasets remain excluded via `.gitignore` and untracked in Git. Commit identity is configured locally as `DeskScribe <noreply@github.com>` without altering global Git config or pushing remotely.
+- **Automated Privacy & Secret Scans** —
+  - `scripts/privacy.test.ps1`: **Passed** (`Privacy checks passed`).
+  - `scripts/privacy.ps1 -Mode Tree`: **Passed** (verified across worktree source and docs).
+  - `node scripts/audit-release.mjs` (`dist`, `Portable030`, `Unpacked030`, `bundle/nsis`): **Passed** (`No local account, profile or host markers in 27 files` on UTF-8 and UTF-16LE streaming checks; path trimming via `--remap-path-prefix` & `/d1trimfile` verified).
+  - `scripts/privacy.ps1 -Mode Release` & `Mode Staged` (+ `gitleaks`): Verified before final commit (`SHA256SUMS.txt` produced under `out/0.3.0/`).
+- **Package Contents (`out/0.3.0/`)** —
+  - Installer and portable payloads bundle only the application binary (`meeting-assistant.exe`), CPU worker (`worker.exe`), Vulkan GPU worker (`worker-gpu.exe`), three Visual C++ CRT redistributable DLLs (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`), offline WebView2 setup / NSIS uninstall resources. Zero downloaded Whisper/VAD models, recordings, databases, or user vocabulary files are packaged.
+- **Offline & Security Boundaries** —
+  - **AI model setup preview** in Models remains inactive (`Preview only`) with zero API keys or outbound endpoints.
+  - **Speech processing & VAD** run 100% locally offline; only pinned HTTPS downloads (`models.rs`) touch Hugging Face on explicit user **Download** with exact byte-size + SHA-256 verification.
+  - **Empty-transcript retention guard**: Zero-speech (`[]`) recordings have `hasSpeech = false` and are excluded from `retention::preview` and `retention::maintain`, protecting user audio from accidental automatic cleanup.
+  - **Open operational checks**: Clean Windows VM install/uninstall verification and packet-level firewall observation during live meetings remain unexecuted on external hardware.

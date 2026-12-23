@@ -17,6 +17,8 @@ Use Windows 11 x64 with the MSVC Rust toolchain, Microsoft C++ Build Tools and W
 ## Review
 
 - [Product requirements](PRODUCT_REQUIREMENTS.md) · [Architecture](ARCHITECTURE.md) · [Implementation plan](IMPLEMENTATION_PLAN.md) · [Decisions](DECISIONS.md)
+- [Priority tracker](PRIORITY_TRACKER.md) · [Superpowers log](SUPERPOWERS_EXECUTION_LOG.md) · [Research findings](RESEARCH_FINDINGS.md)
+- [Indian English recognition](INDIAN_ENGLISH_RECOGNITION.md) · [Transcription pipeline](TRANSCRIPTION_PIPELINE.md) · [Audio preprocessing](AUDIO_PREPROCESSING.md) · [Performance report](PERFORMANCE_REPORT.md) · [Accuracy report](ACCURACY_REPORT.md)
 - [Progress and limitations](PROGRESS.md) · [Model evaluation](MODEL_EVALUATION.md) · [Test report](TEST_REPORT.md)
 - [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Privacy audit](PRIVACY_AUDIT.md) · [Third-party notices](THIRD_PARTY.md) · [Changelog](CHANGELOG.md)
 
