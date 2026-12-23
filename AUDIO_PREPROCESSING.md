@@ -1,4 +1,4 @@
-# Audio Preprocessing & Resampling Pipeline — DeskScribe v0.3.0
+# Audio Preprocessing & Resampling Pipeline — DeskScribe v0.3.1
 
 ## Non-Destructive Invariant
 
@@ -9,13 +9,15 @@ Original dual-channel 16 kHz WAV recordings (`Audio.wav`) are **never** overwrit
 ### Defect in v0.2.0
 `timeline.rs` previously downsampled 44.1 kHz / 48 kHz WASAPI capture streams to 16 kHz using simple boxcar averaging. Boxcar averaging has poor stopband attenuation above the 8 kHz Nyquist limit, folding high-frequency sibilants and noise back into the speech band.
 
-### v0.3.0 Implementation
+### v0.3.0–v0.3.1 Implementation & Packet vs Streaming Evaluation (`P3.4`)
 - Implemented a pure zero-dependency Rust **Blackman-windowed sinc anti-aliasing resampler** (`resample_to_16k`) preserving exact sample-clock alignment across multi-hour recordings.
-- Zero external crate dependencies keep `cargo test --locked` 100% offline.
-- Covered by 3 unit tests in `src-tauri/src/timeline.rs`:
+- Evaluated per-packet 20 ms WASAPI boundary clamping vs continuous full-stream sinc resampling (`timeline::tests::packet_boundary_resampling_vs_continuous_sinc_measurement` on 48 kHz -> 16 kHz 1 kHz audio): measured **RMSE = 0.000183 (-74.7 dB)** and maximum boundary step difference **0.002295 (-52.8 dB)**, justifying retaining the zero-state lock-free packet architecture.
+- Zero external crate dependencies keep `cargo test --locked --offline` clean.
+- Covered by 4 unit tests in `src-tauri/src/timeline.rs`:
   1. DC preservation and exact output frame counts for 44.1 kHz and 48 kHz inputs.
   2. Strong stopband attenuation of a 12 kHz out-of-band tone (anti-aliasing verification).
   3. Passband fidelity for a 1 kHz in-band speech tone.
+  4. 20 ms packet vs continuous sinc RMSE / step measurement (`rmse = 0.000183`).
 
 ## 2. Selective Adaptive Microphone Preprocessing (`src-tauri/src/preprocess.rs`)
 

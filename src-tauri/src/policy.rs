@@ -106,7 +106,13 @@ pub fn validate(p: &Value) -> Result<()> {
     if let Some(rp) = p.get("recognitionProfile") {
         ensure!(matches!(
             rp.as_str(),
-            Some("general_english" | "indian_english" | "auto_detect" | "multilingual")
+            Some(
+                "general_english"
+                    | "indian_english"
+                    | "auto_detect"
+                    | "multilingual"
+                    | "explicit_language"
+            )
         ));
     }
     if let Some(vp) = p.get("vocabularyProfile") {

@@ -31,6 +31,7 @@ pub fn preview(db: &Library, days: u64, now: DateTime<Utc>) -> Result<Vec<Value>
         m["state"] == "ready"
             && m["text"] == true
             && m["hasSpeech"] == true
+            && m["failure"].as_str().unwrap_or("").is_empty()
             && m["started"]
                 .as_str()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -64,8 +65,8 @@ pub fn prepare(db: &Library, old: &Value, new: &mut Value, now: DateTime<Utc>) -
 pub fn remove(db: &Library, batch: Vec<i64>) -> Result<()> {
     let mut failed = false;
     for id in batch {
-        // The library rechecks ownership and job state inside its deletion transaction.
-        if db.delete(id, true, false).is_err() {
+        // The library rechecks state, ownership, and verified speech inside its deletion transaction.
+        if db.delete_auto_retained(id).is_err() {
             failed = true
         }
     }

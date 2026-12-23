@@ -221,4 +221,36 @@ mod tests {
             "In-band 1 kHz RMS {rms} drifted from expected {expected_rms}"
         );
     }
+
+    #[test]
+    fn packet_boundary_resampling_vs_continuous_sinc_measurement() {
+        // Measure MSE / max boundary step difference across 20 ms 48 kHz WASAPI packets vs full-buffer resampling.
+        let rate = 48000u32;
+        let total_in = 48000usize; // 1.0 s
+        let mono: Vec<f32> = (0..total_in)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / rate as f32).sin())
+            .collect();
+        let continuous = resample_to_16k(&mono, rate, 16000, 0, 16000);
+
+        let mut tl = Timeline::default();
+        let pkt_in = 960usize; // 20 ms @ 48 kHz = 320 frames @ 16 kHz
+        for (idx, chunk) in mono.chunks(pkt_in).enumerate() {
+            assert_eq!(tl.push(0, idx as u64 * 320, chunk, rate), None);
+        }
+        let drained = tl.drain(16000);
+        let packet: Vec<f32> = drained.chunks_exact(2).map(|f| f[0] as f32 / 32767.0).collect();
+
+        let mut max_edge_diff = 0.0f32;
+        let mut sq_sum = 0.0f64;
+        for i in 160..15840 {
+            let d = (packet[i] - continuous[i]).abs();
+            if d > max_edge_diff {
+                max_edge_diff = d;
+            }
+            sq_sum += (d as f64) * (d as f64);
+        }
+        let rmse = (sq_sum / 15680.0).sqrt();
+        eprintln!("[P3.4 timeline measurement] 48kHz->16kHz 20ms packet vs continuous: rmse={rmse:.6}, max_diff={max_edge_diff:.6}");
+        assert!(rmse < 0.02, "packet resampling RMSE {rmse} too high");
+    }
 }

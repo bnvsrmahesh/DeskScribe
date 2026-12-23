@@ -8,12 +8,16 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub struct Library {
     pub home: PathBuf,
     pub db: Mutex<Connection>,
+    pub revision: AtomicU64,
 }
 
 pub(crate) struct JobChunk {
@@ -23,9 +27,17 @@ pub(crate) struct JobChunk {
 }
 
 pub fn has_speech_text(lines: &Value) -> bool {
-    lines.as_array().is_some_and(|arr| {
-        arr.iter()
-            .any(|item| !item["text"].as_str().unwrap_or("").trim().is_empty())
+    let Some(arr) = lines.as_array() else {
+        return false;
+    };
+    arr.iter().any(|item| {
+        let Some(text) = item["text"].as_str() else {
+            return false;
+        };
+        let trimmed = text.trim();
+        !trimmed.is_empty()
+            && !crate::jobs::is_exact_non_speech_annotation(trimmed)
+            && !crate::jobs::normalized_words(trimmed).is_empty()
     })
 }
 
@@ -113,6 +125,12 @@ pub fn valid_root(path: &Path) -> Result<PathBuf> {
 }
 
 impl Library {
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+    pub fn bump(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+    }
     fn connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.db
             .lock()
@@ -132,10 +150,12 @@ impl Library {
             &self.home.join("Settings/preferences.json"),
             &serde_json::to_vec(&settings)?,
         )?;
+        self.bump();
         Ok(settings)
     }
     pub fn interrupt_recording(&self, id: i64) -> Result<()> {
         self.connection()?.execute("UPDATE meetings SET state='interrupted',progress=0,warning='Recording interrupted. Check storage and reopen the app to recover any audio.' WHERE id=? AND state='recording'",[id])?;
+        self.bump();
         Ok(())
     }
     pub fn fail_job(&self, id: i64, reason: &str) -> Result<()> {
@@ -152,6 +172,7 @@ impl Library {
             params![id, reason],
         )?;
         tx.commit()?;
+        self.bump();
         Ok(())
     }
     pub fn open(home: PathBuf) -> Result<Self> {
@@ -165,29 +186,76 @@ impl Library {
         ] {
             fs::create_dir_all(home.join(sub))?;
         }
-        let db = Connection::open(home.join("Database/library.sqlite"))?;
+        let mut db = Connection::open(home.join("Database/library.sqlite"))?;
         db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;
- CREATE TABLE IF NOT EXISTS meetings(id INTEGER PRIMARY KEY AUTOINCREMENT,root TEXT NOT NULL,folder TEXT NOT NULL,started TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',duration INTEGER DEFAULT 0,state TEXT DEFAULT 'recording',progress INTEGER DEFAULT 0,warning TEXT DEFAULT '',options TEXT NOT NULL DEFAULT '{}',UNIQUE(root,folder));
+ CREATE TABLE IF NOT EXISTS meetings(id INTEGER PRIMARY KEY AUTOINCREMENT,root TEXT NOT NULL,folder TEXT NOT NULL,started TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',duration INTEGER DEFAULT 0,state TEXT DEFAULT 'recording',progress INTEGER DEFAULT 0,warning TEXT DEFAULT '',options TEXT NOT NULL DEFAULT '{}',has_text INTEGER NOT NULL DEFAULT 0,has_speech INTEGER NOT NULL DEFAULT 0,UNIQUE(root,folder));
  CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY,meeting INTEGER REFERENCES meetings(id) ON DELETE CASCADE,content TEXT NOT NULL,edited INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS job_failures(meeting INTEGER PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,reason TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS job_chunks(meeting INTEGER REFERENCES meetings(id) ON DELETE CASCADE,done INTEGER NOT NULL,digest BLOB NOT NULL,content TEXT NOT NULL,PRIMARY KEY(meeting,done));
  CREATE TRIGGER IF NOT EXISTS clear_job_chunks AFTER UPDATE OF state ON meetings WHEN NEW.state IN ('ready','archiving','archived','deleting') BEGIN DELETE FROM job_chunks WHERE meeting=NEW.id; END;
  CREATE TRIGGER IF NOT EXISTS clear_job_error AFTER UPDATE OF state ON meetings WHEN NEW.state!='failed' BEGIN DELETE FROM job_failures WHERE meeting=NEW.id; END;
  CREATE VIRTUAL TABLE IF NOT EXISTS searchable USING fts5(body);")?;
-        let has_options: bool = db
+        let columns: Vec<String> = db
             .prepare("PRAGMA table_info(meetings)")?
             .query_map([], |r| r.get::<_, String>(1))?
             .filter_map(Result::ok)
-            .any(|col| col == "options");
-        if !has_options {
+            .collect();
+        if !columns.iter().any(|col| col == "options") {
             db.execute(
                 "ALTER TABLE meetings ADD COLUMN options TEXT NOT NULL DEFAULT '{}'",
                 [],
             )?;
         }
+        if !columns.iter().any(|col| col == "has_text") {
+            db.execute(
+                "ALTER TABLE meetings ADD COLUMN has_text INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        let migrated_has_speech = !columns.iter().any(|col| col == "has_speech");
+        if migrated_has_speech {
+            db.execute(
+                "ALTER TABLE meetings ADD COLUMN has_speech INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        {
+            let tx = db.transaction()?;
+            let candidates: Vec<(i64, String)> = {
+                let sql = if migrated_has_speech {
+                    "SELECT m.id, (SELECT v.content FROM versions v WHERE v.meeting = m.id ORDER BY v.id DESC LIMIT 1)
+                     FROM meetings m
+                     WHERE EXISTS(SELECT 1 FROM versions v WHERE v.meeting = m.id)"
+                } else {
+                    "SELECT m.id, (SELECT v.content FROM versions v WHERE v.meeting = m.id ORDER BY v.id DESC LIMIT 1)
+                     FROM meetings m
+                     WHERE m.has_text = 0 AND EXISTS(SELECT 1 FROM versions v WHERE v.meeting = m.id)"
+                };
+                let mut stmt = tx.prepare(sql)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, content) in candidates {
+                let has_speech: i64 = if serde_json::from_str::<Value>(&content)
+                    .ok()
+                    .is_some_and(|v| has_speech_text(&v))
+                {
+                    1
+                } else {
+                    0
+                };
+                tx.execute(
+                    "UPDATE meetings SET has_text = 1, has_speech = ? WHERE id = ?",
+                    params![has_speech, id],
+                )?;
+            }
+            tx.commit()?;
+        }
         Ok(Self {
             home,
             db: Mutex::new(db),
+            revision: AtomicU64::new(1),
         })
     }
     pub fn settings(&self) -> Value {
@@ -239,6 +307,7 @@ impl Library {
                 )?,
             )?;
             tx.commit()?;
+            self.bump();
             return Ok(id);
         }
         anyhow::bail!("Folder limit")
@@ -297,11 +366,13 @@ impl Library {
                 id
             ],
         )?;
+        self.bump();
         Ok(())
     }
     pub fn warn(&self, id: i64, msg: &str) -> Result<()> {
         self.connection()?
             .execute("UPDATE meetings SET warning=? WHERE id=?", params![msg, id])?;
+        self.bump();
         Ok(())
     }
     pub fn recover(&self) -> Result<()> {
@@ -354,6 +425,7 @@ impl Library {
                 )?;
             }
         }
+        self.bump();
         Ok(())
     }
     pub fn list(&self, query: &str) -> Result<Vec<Value>> {
@@ -361,26 +433,22 @@ impl Library {
         ensure!(query.len() <= 512);
         let db = self.connection()?;
         let mut q=db.prepare("SELECT id,started,title,duration,state,progress,warning,
-            EXISTS(SELECT 1 FROM versions WHERE meeting=meetings.id),
+            has_text,
             coalesce((SELECT reason FROM job_failures WHERE meeting=meetings.id),''),
             coalesce((SELECT max(done)/64 FROM job_chunks WHERE meeting=meetings.id),0),
-            coalesce((SELECT content FROM versions WHERE meeting=meetings.id ORDER BY id DESC LIMIT 1),''),
+            has_speech,
             options
             FROM meetings WHERE ?1='' OR instr(lower(title),lower(?1)) OR id IN(SELECT rowid FROM searchable WHERE searchable MATCH ?2) ORDER BY id DESC")?;
         let pattern = format!("\"{}\"", query.replace('"', "\"\""));
         let rows = q.query_map(params![query, pattern], |r| {
-            let latest: String = r.get(10)?;
-            let has_speech = serde_json::from_str::<Value>(&latest)
-                .ok()
-                .is_some_and(|v| has_speech_text(&v));
             let opts: Value = serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or(json!({}));
             Ok(json!({
                 "id":r.get::<_,i64>(0)?, "started":r.get::<_,String>(1)?,
                 "title":r.get::<_,String>(2)?, "duration":r.get::<_,i64>(3)?,
                 "state":r.get::<_,String>(4)?, "progress":r.get::<_,i32>(5)?,
-                "warning":r.get::<_,String>(6)?, "text":r.get::<_,bool>(7)?,
+                "warning":r.get::<_,String>(6)?, "text":r.get::<_,i64>(7)? != 0,
                 "failure":r.get::<_,String>(8)?, "processedMs":r.get::<_,i64>(9)?,
-                "hasSpeech": has_speech,
+                "hasSpeech": r.get::<_, i64>(10)? != 0,
                 "disableVocab": opts["disableVocab"] == true
             }))
         })?;
@@ -392,6 +460,7 @@ impl Library {
             "UPDATE meetings SET title=? WHERE id=?",
             params![title.trim(), id],
         )?;
+        self.bump();
         Ok(())
     }
     pub fn state(&self, id: i64, state: &str, progress: u64) -> Result<()> {
@@ -399,6 +468,7 @@ impl Library {
             "UPDATE meetings SET state=?,progress=? WHERE id=?",
             params![state, i64::try_from(progress)?, id],
         )?;
+        self.bump();
         Ok(())
     }
     pub fn job_options(&self, id: i64) -> Result<Value> {
@@ -419,6 +489,7 @@ impl Library {
             "UPDATE meetings SET options=? WHERE id=?",
             params![serde_json::to_string(&opts)?, id],
         )?;
+        self.bump();
         Ok(())
     }
     pub fn enqueue(&self, id: i64) -> Result<()> {
@@ -430,11 +501,16 @@ impl Library {
             self.set_disable_vocab(id, disable)?;
         }
         ensure!(self.connection()?.execute("UPDATE meetings SET state='queued',progress=CASE WHEN state='failed' THEN progress ELSE 0 END WHERE id=? AND state IN ('saved','ready','failed')",[id])?==1);
+        self.bump();
         Ok(())
     }
     pub fn claim(&self) -> Result<Option<i64>> {
         use rusqlite::OptionalExtension;
-        Ok(self.connection()?.query_row("UPDATE meetings SET state='working' WHERE id=(SELECT id FROM meetings WHERE state='queued' ORDER BY id LIMIT 1) RETURNING id",[],|r|r.get(0)).optional()?)
+        let claimed = self.connection()?.query_row("UPDATE meetings SET state='working' WHERE id=(SELECT id FROM meetings WHERE state='queued' ORDER BY id LIMIT 1) RETURNING id",[],|r|r.get(0)).optional()?;
+        if claimed.is_some() {
+            self.bump();
+        }
+        Ok(claimed)
     }
     pub(crate) fn requeue(&self, id: i64) -> Result<()> {
         ensure!(
@@ -443,6 +519,7 @@ impl Library {
                 [id]
             )? == 1
         );
+        self.bump();
         Ok(())
     }
     pub(crate) fn chunks(&self, id: i64) -> Result<Vec<JobChunk>> {
@@ -478,6 +555,7 @@ impl Library {
             )? == 1
         );
         tx.commit()?;
+        self.bump();
         Ok(())
     }
     pub fn segments(&self, id: i64, original: bool) -> Result<Value> {
@@ -494,6 +572,7 @@ impl Library {
         let text = render(lines, false)?;
         let raw = serde_json::to_string_pretty(lines)?;
         ensure!(raw.len() < 32_000_000);
+        let has_speech: i64 = if has_speech_text(lines) { 1 } else { 0 };
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         if edited {
@@ -513,20 +592,63 @@ impl Library {
             params![id, text],
         )?;
         tx.execute(
-            "UPDATE meetings SET state=CASE WHEN state='archived' THEN 'archived' ELSE 'ready' END,progress=100 WHERE id=?",
-            [id],
+            "UPDATE meetings SET state=CASE WHEN state='archived' THEN 'archived' ELSE 'ready' END,progress=100,has_text=1,has_speech=? WHERE id=?",
+            params![has_speech, id],
         )?;
         atomic(&dir.join("Transcript.json"), raw.as_bytes())?;
         atomic(&dir.join("Transcript.txt"), text.as_bytes())?;
         tx.commit()?;
+        self.bump();
         Ok(())
     }
     pub fn delete(&self, id: i64, audio_only: bool, discard: bool) -> Result<()> {
+        self.delete_inner(id, audio_only, discard, false)
+    }
+    pub fn delete_auto_retained(&self, id: i64) -> Result<()> {
+        self.delete_inner(id, true, false, true)
+    }
+    fn delete_inner(
+        &self,
+        id: i64,
+        audio_only: bool,
+        discard: bool,
+        require_verified_speech: bool,
+    ) -> Result<()> {
+        use rusqlite::OptionalExtension;
         let dir = self.dir(id)?;
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         let state: String =
             tx.query_row("SELECT state FROM meetings WHERE id=?", [id], |r| r.get(0))?;
+        if require_verified_speech {
+            ensure!(
+                state == "ready",
+                notice("Recording protected: no verified speech transcript.")
+            );
+            let has_failure: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM job_failures WHERE meeting=?)",
+                [id],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                !has_failure,
+                notice("Recording protected: no verified speech transcript.")
+            );
+            let latest: Option<String> = tx
+                .query_row(
+                    "SELECT content FROM versions WHERE meeting=? ORDER BY id DESC LIMIT 1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let verified_speech = latest
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .is_some_and(|parsed| parsed.is_array() && has_speech_text(&parsed));
+            ensure!(
+                verified_speech,
+                notice("Recording protected: no verified speech transcript.")
+            );
+        }
         ensure!(state != "working" && (state != "recording" || discard));
         let manifest = dir.join("Metadata.json");
         let owned = manifest.try_exists()?;
@@ -541,11 +663,13 @@ impl Library {
             ensure!(state == "ready" || state == "archiving");
             tx.execute("UPDATE meetings SET state='archiving' WHERE id=?", [id])?;
             tx.commit()?;
+            self.bump();
             let wav = dir.join("Audio.wav");
             if wav.try_exists()? {
                 fs::remove_file(wav)?;
             }
             db.execute("UPDATE meetings SET state='archived' WHERE id=?", [id])?;
+            self.bump();
         } else {
             // Commit the user's deletion request before any irreversible filesystem change.
             tx.execute(
@@ -555,6 +679,7 @@ impl Library {
             tx.execute("DELETE FROM searchable WHERE rowid=?", [id])?;
             tx.execute("DELETE FROM versions WHERE meeting=?", [id])?;
             tx.commit()?;
+            self.bump();
             if owned {
                 for name in [
                     "Audio.wav",
@@ -573,6 +698,7 @@ impl Library {
                 }
             }
             db.execute("DELETE FROM meetings WHERE id=?", [id])?;
+            self.bump();
             let _ = fs::remove_dir(dir);
         }
         Ok(())

@@ -206,15 +206,46 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
     match action {
         "snapshot" => {
             let status = control_lock(&rt.recorder).snapshot();
-            let mut items = db.list(args["query"].as_str().unwrap_or(""))?;
-            if args["audioFiles"] == true {
+            let lib_rev = db.revision();
+            let since_rev = args["sinceRevision"].as_u64();
+            let query = args["query"].as_str().unwrap_or("");
+            let want_audio = args["audioFiles"] == true;
+            let want_models = args["modelsInfo"] == true;
+            let gpu_ok = queue::gpu_available();
+            let stage = control_lock(&rt.stage).clone();
+            if since_rev == Some(lib_rev) && query.is_empty() && !want_audio && !want_models {
+                return Ok(json!({
+                    "itemsUnchanged": true,
+                    "libraryRevision": lib_rev,
+                    "status": status,
+                    "stage": stage,
+                    "transfer": *control_lock(&rt.transfer),
+                    "notice": *control_lock(&rt.notice),
+                    "processor": *control_lock(&rt.processor),
+                    "gpuWorker": gpu_ok,
+                    "root": db.root(),
+                }));
+            }
+            let items_unchanged = since_rev == Some(lib_rev) && query.is_empty() && !want_audio;
+            let mut items = if items_unchanged {
+                Vec::new()
+            } else {
+                db.list(query)?
+            };
+            if !items_unchanged && want_audio {
                 retention::annotate(&db, &mut items);
             }
-            let gpu_ok = queue::gpu_available();
-            let active_profile = meeting_assistant::profiles::RecognitionProfile::parse(
-                cfg["recognitionProfile"].as_str().unwrap_or("general_english"),
+            let active_profile = meeting_assistant::profiles::reconcile_profile_and_language(
+                cfg["recognitionProfile"].as_str(),
+                cfg["language"].as_str().unwrap_or("en"),
+            )
+            .0;
+            let hardware = models::inspect_hardware(
+                gpu_ok,
+                cfg["gpu"] != false,
+                rt.gpu_failures.load(std::sync::atomic::Ordering::Relaxed),
             );
-            let recommended_model = active_profile.recommended_model(gpu_ok);
+            let recommended_model = models::recommend_model(active_profile, &hardware);
             let catalog: Vec<_> = models::CATALOG
                 .iter()
                 .map(|m| {
@@ -244,10 +275,28 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
                 .metadata()
                 .map(|s| s.len())
                 .unwrap_or(0);
-            let stage = control_lock(&rt.stage).clone();
-            return Ok(
-                json!({"status":status,"items":items,"models":catalog,"recommendedModel":recommended_model,"vad":{"id":models::VAD_MODEL.id,"size":models::VAD_MODEL.size,"installed":vad_installed,"bytes":vad_bytes},"transfer":*control_lock(&rt.transfer),"notice":*control_lock(&rt.notice),"space":fs2::available_space(&dir).unwrap_or(0),"root":db.root(),"gpuWorker":gpu_ok,"processor":*control_lock(&rt.processor),"stage":stage}),
-            );
+            return Ok(json!({
+                "itemsUnchanged": items_unchanged,
+                "libraryRevision": lib_rev,
+                "status": status,
+                "items": items,
+                "models": catalog,
+                "hardware": hardware,
+                "recommendedModel": recommended_model,
+                "vad": {
+                    "id": models::VAD_MODEL.id,
+                    "size": models::VAD_MODEL.size,
+                    "installed": vad_installed,
+                    "bytes": vad_bytes,
+                },
+                "transfer": *control_lock(&rt.transfer),
+                "notice": *control_lock(&rt.notice),
+                "space": fs2::available_space(&dir).unwrap_or(0),
+                "root": db.root(),
+                "gpuWorker": gpu_ok,
+                "processor": *control_lock(&rt.processor),
+                "stage": stage,
+            }));
         }
         "settings" => return Ok(cfg),
         "devices" => return devices::devices(),
@@ -311,6 +360,7 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             if keys_changed {
                 control_lock(&rt.notice).clear();
             }
+            db.bump();
             if cfg["background"] == true && new["background"] != true && rt.active() {
                 rt.interrupt();
             }
@@ -343,6 +393,10 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             let actual = devices::resolve(&devices::devices()?, &cfg);
             devices::check_sources(&shown, &actual, args["single"] == true)?;
             ensure!(args["confirmed"] == true);
+            if cfg["background"] != true {
+                rt.interrupt();
+                queue::release_warm_worker(&rt);
+            }
             record.start(db.inner().clone(), actual, action == "test")?;
             if cfg["background"] != true {
                 rt.interrupt();
@@ -437,14 +491,19 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
         }
         "download" | "remove" => {
             let m = models::model_or_vad(args["model"].as_str().unwrap_or(""))?;
-            let mut transfer = control_lock(&rt.transfer);
-            ensure!(transfer.is_empty());
+            ensure!(control_lock(&rt.transfer).is_empty());
             if action == "remove" {
                 ensure!(args["confirmed"] == true && control_lock(&rt.worker).is_none());
+                queue::release_warm_worker(&rt);
                 fs::remove_file(dir.join(m.file()))?;
+                db.bump();
             } else {
+                queue::release_warm_worker(&rt);
+                let mut transfer = control_lock(&rt.transfer);
+                ensure!(transfer.is_empty());
                 *transfer = m.id.to_owned();
                 let state = rt.inner().clone();
+                let lib_ref = db.inner().clone();
                 std::thread::spawn(move || {
                     let result = models::download(&dir, m);
                     *control_lock(&state.notice) = if result.is_ok() {
@@ -453,6 +512,8 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
                         "Download or verification failed. Check space and connection, then retry."
                     }
                     .into();
+                    queue::release_warm_worker(&state);
+                    lib_ref.bump();
                     control_lock(&state.transfer).clear();
                 });
             }
@@ -464,6 +525,7 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
         "quit" => {
             ensure!(!rt.active());
             rt.interrupt();
+            queue::release_warm_worker(&rt);
             app.exit(0);
         }
         _ => anyhow::bail!("Unsupported action"),

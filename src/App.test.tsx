@@ -735,7 +735,7 @@ test("Settings configures Indian English recognition profile, audio enhancement,
   const profile = screen.getByRole("combobox", {
     name: "Recognition profile",
   }) as HTMLSelectElement;
-  expect(profile.value).toBe("general_english");
+  await waitFor(() => expect(profile.value).toBe("explicit_language"));
   fireEvent.change(profile, { target: { value: "indian_english" } });
   await screen.findByText("Preferences saved.");
   expect(dispatched("save")[0].recognitionProfile).toBe("indian_english");
@@ -861,6 +861,362 @@ test("Transcript viewer supports consistent speaker renaming and opt-in correcti
   await waitFor(() => {
     const saved = dispatched("save");
     expect(saved.length).toBeGreaterThan(0);
-    expect(saved[saved.length - 1].vocabulary).toContain("Databricks");
+    expect(saved[saved.length - 1].corrections).toEqual([
+      { heard: "data bricks", preferred: "Databricks" },
+    ]);
+    expect(saved[saved.length - 1].vocabulary).toEqual([]);
   });
+});
+
+test("Settings synchronizes explicit language selection with recognition profile and persists choices", async () => {
+  open({}, undefined, {
+    language: "hi",
+  });
+  fireEvent.click(await screen.findByText("Settings"));
+
+  const language = (await screen.findByRole("combobox", {
+    name: "Language",
+  })) as HTMLSelectElement;
+  const profile = screen.getByRole("combobox", {
+    name: "Recognition profile",
+  }) as HTMLSelectElement;
+
+  await waitFor(() => {
+    expect(language.value).toBe("hi");
+    expect(profile.value).not.toBe("general_english");
+    expect(profile.value).not.toBe("indian_english");
+  });
+  expect(dispatched("save")).toEqual([]);
+
+  fireEvent.change(language, { target: { value: "fr" } });
+  await screen.findByText("Preferences saved.");
+  await waitFor(() => {
+    const saves = dispatched("save");
+    expect(saves.length).toBeGreaterThan(0);
+    const latest = saves[saves.length - 1];
+    expect(latest.language).toBe("fr");
+    expect(latest.recognitionProfile).not.toBe("general_english");
+    expect(latest.recognitionProfile).not.toBe("indian_english");
+  });
+  expect(language.value).toBe("fr");
+  expect(profile.value).not.toBe("general_english");
+  expect(profile.value).not.toBe("indian_english");
+
+  fireEvent.change(profile, { target: { value: "indian_english" } });
+  await waitFor(() => {
+    const saves = dispatched("save");
+    expect(saves.length).toBeGreaterThanOrEqual(2);
+    const latest = saves[saves.length - 1];
+    expect(latest.recognitionProfile).toBe("indian_english");
+    expect(latest.language).toBe("en");
+  });
+  expect(language.value).toBe("en");
+  expect(profile.value).toBe("indian_english");
+  expect(screen.getByText(/Whisper 'en' language token/i)).toBeTruthy();
+
+  fireEvent.change(profile, { target: { value: "multilingual" } });
+  await waitFor(() => {
+    const latest = dispatched("save").at(-1);
+    expect(latest.recognitionProfile).toBe("multilingual");
+    expect(latest.language).toBe("auto");
+  });
+  expect(language.value).toBe("auto");
+  expect(
+    screen.getByText(/Effective Whisper language: 'auto' \(automatic detection\)/),
+  ).toBeTruthy();
+
+  fireEvent.change(language, { target: { value: "ta" } });
+  await waitFor(() => {
+    const latest = dispatched("save").at(-1);
+    expect(latest.language).toBe("ta");
+    expect(latest.recognitionProfile).toBe("explicit_language");
+  });
+  expect(profile.value).toBe("explicit_language");
+  expect(screen.getByText(/Effective Whisper language: 'ta'/)).toBeTruthy();
+});
+
+test("Settings reconciles legacy auto language and contradictory English profile settings on load", async () => {
+  open({}, undefined, {
+    language: "auto",
+  });
+  fireEvent.click(await screen.findByText("Settings"));
+  const language = (await screen.findByRole("combobox", {
+    name: "Language",
+  })) as HTMLSelectElement;
+  const profile = screen.getByRole("combobox", {
+    name: "Recognition profile",
+  }) as HTMLSelectElement;
+  await waitFor(() => {
+    expect(language.value).toBe("auto");
+    expect(profile.value).toBe("auto_detect");
+  });
+  expect(dispatched("save")).toEqual([]);
+
+  cleanup();
+  open({}, undefined, {
+    language: "te",
+    recognitionProfile: "indian_english",
+  });
+  fireEvent.click(await screen.findByText("Settings"));
+  const language2 = (await screen.findByRole("combobox", {
+    name: "Language",
+  })) as HTMLSelectElement;
+  const profile2 = screen.getByRole("combobox", {
+    name: "Recognition profile",
+  }) as HTMLSelectElement;
+  await waitFor(() => {
+    expect(language2.value).toBe("te");
+    expect(profile2.value).toBe("explicit_language");
+  });
+  expect(
+    screen.getByText(/Effective Whisper language: 'te'/),
+  ).toBeTruthy();
+  expect(dispatched("save")).toEqual([]);
+});
+
+test("remembered corrections stay separate from custom vocabulary and trigger per-meeting disable toggle", async () => {
+  open(
+    {
+      items: [
+        {
+          id: 2,
+          title: "Platform sync",
+          state: "ready",
+          text: true,
+          hasSpeech: true,
+          started: "2026-12-22T11:00:00+05:30",
+          duration: 60000,
+          progress: 100,
+        },
+      ],
+      segmentsById: {
+        2: [
+          {
+            ms: 1000,
+            speaker: "Me",
+            text: "Use kubernetis today",
+          },
+        ],
+      },
+    },
+    undefined,
+    {
+      rememberCorrections: true,
+      vocabulary: ["Snowflake"],
+      vocabularyEnabled: true,
+      corrections: [],
+    },
+  );
+  fireEvent.click(await screen.findByText("History"));
+  fireEvent.click(await screen.findByText("Platform sync"));
+  await screen.findByText("Use kubernetis today");
+
+  fireEvent.click(screen.getByRole("button", { name: "Edit transcript" }));
+  fireEvent.change(screen.getByLabelText("Transcript text"), {
+    target: { value: "Use Kubernetes today" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save corrections" }));
+  expect(await screen.findByText(/Remember this correction/i)).toBeTruthy();
+
+  fireEvent.click(
+    screen.getByRole("button", { name: "Remember correction" }),
+  );
+  await waitFor(() => {
+    const saves = dispatched("save");
+    expect(saves.length).toBeGreaterThan(0);
+    const latestSave = saves[saves.length - 1];
+    expect(latestSave.corrections).toContainEqual({
+      heard: "kubernetis",
+      preferred: "Kubernetes",
+    });
+    expect(latestSave.vocabulary).toEqual(["Snowflake"]);
+    expect(latestSave.vocabulary).not.toContain("Kubernetes");
+  });
+
+  cleanup();
+  api.mockReset();
+  open(
+    {
+      items: [
+        {
+          id: 2,
+          title: "Platform sync",
+          state: "ready",
+          text: true,
+          hasSpeech: true,
+          started: "2026-12-22T11:00:00+05:30",
+          duration: 60000,
+          progress: 100,
+        },
+      ],
+      segmentsById: {
+        2: [
+          {
+            ms: 1000,
+            speaker: "Me",
+            text: "Use Kubernetes today",
+          },
+        ],
+      },
+    },
+    undefined,
+    {
+      vocabulary: [],
+      vocabularyProfile: "general",
+      vocabularyEnabled: true,
+      rememberCorrections: true,
+      corrections: [{ heard: "kubernetis", preferred: "Kubernetes" }],
+    },
+  );
+  fireEvent.click(await screen.findByText("History"));
+  fireEvent.click(await screen.findByText("Platform sync"));
+  await screen.findByText("Use Kubernetes today");
+
+  const disableVocabBox = screen.getByLabelText(
+    "Disable vocabulary for this meeting",
+  ) as HTMLInputElement;
+  expect(disableVocabBox).toBeTruthy();
+  expect(disableVocabBox.checked).toBe(false);
+  fireEvent.click(disableVocabBox);
+  await waitFor(() =>
+    expect(dispatched("meeting_options")[0]).toEqual({
+      id: 2,
+      disableVocab: true,
+    }),
+  );
+  expect(disableVocabBox.checked).toBe(true);
+
+  fireEvent.click(screen.getByText("Settings"));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Remove correction kubernetis" }),
+  );
+  await waitFor(() => {
+    const saves = dispatched("save");
+    expect(saves.length).toBeGreaterThan(0);
+    const latestSave = saves[saves.length - 1];
+    expect(latestSave.corrections).toEqual([]);
+    expect(latestSave.vocabulary).toEqual([]);
+  });
+});
+
+test("Queue speed uses unique completedRecordingMs rather than inflated decodedMs", async () => {
+  open({
+    items: [queued],
+    stage: {
+      stage: "Transcribing microphone",
+      recordingMs: 60000,
+      completedRecordingMs: 30000,
+      speechMs: 12000,
+      decodedMs: 90000,
+      elapsedMs: 10000,
+      model: "small",
+      backend: "GPU (Vulkan)",
+      vadFallback: false,
+    },
+  });
+  fireEvent.click(await screen.findByText("Queue"));
+  expect(await screen.findByText("Transcribing microphone")).toBeTruthy();
+  expect(screen.getByText(/3\.00×/)).toBeTruthy();
+  expect(screen.queryByText(/9\.00×/)).toBeNull();
+});
+
+test("Models view displays hardware summary for GPU/VRAM recommendation", async () => {
+  open({
+    hardware: {
+      adapterName: "NVIDIA RTX 500 Ada Generation Laptop GPU",
+      dedicatedVramMb: 4096,
+      totalRamMb: 16384,
+      cpuThreads: 22,
+      recommendationReason:
+        "4 GB Vulkan GPU detected; Large V3 Turbo Q5 fits in ~1.05 GB VRAM.",
+    },
+    recommendedModel: "large-v3-turbo-q5_0",
+    models: [
+      {
+        id: "large-v3-turbo-q5_0",
+        size: 574000000,
+        bytes: 0,
+        installed: true,
+        recommended: true,
+      },
+    ],
+  });
+  fireEvent.click(await screen.findByText("Models"));
+  expect(await screen.findByText("Recommended")).toBeTruthy();
+  expect(screen.getByText(/NVIDIA RTX 500 Ada/i)).toBeTruthy();
+  expect(screen.getByText(/4 GB Vulkan GPU detected/i)).toBeTruthy();
+});
+
+test("Models view requests fresh modelsInfo even when sinceRevision is sent", async () => {
+  const seenSnapshots: Record<string, unknown>[] = [];
+  api.mockImplementation(async (command: string, args: unknown) => {
+    const a = args as { action: string; args?: Record<string, unknown> };
+    if (command === "dispatch" && a.action === "devices") return [[], []];
+    if (command === "dispatch" && a.action === "settings") return {};
+    if (command === "dispatch" && a.action === "snapshot") {
+      seenSnapshots.push(a.args || {});
+      return {
+        items: [],
+        itemsUnchanged: !!a.args?.sinceRevision,
+        libraryRevision: 1,
+        models: a.args?.modelsInfo
+          ? [{ id: "medium", size: 1533763059, bytes: 0, installed: true }]
+          : [{ id: "medium", size: 1533763059, bytes: 0, installed: false }],
+        space: 10e9,
+        root: "C:\\Recordings",
+        transfer: "",
+        notice: "",
+        status: { mode: "", ms: 0, levels: [0, 0], warning: "" },
+      };
+    }
+    return {};
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByText("Models"));
+  expect(await screen.findByLabelText("Use model Medium")).toBeTruthy();
+  expect(seenSnapshots.some((s) => s.modelsInfo === true)).toBe(true);
+});
+
+test("Queue speed uses sessionCompletedMs on resumed runs and ExplicitLanguage avoids stale auto", async () => {
+  open(
+    {
+      items: [
+        {
+          id: 5,
+          title: "Resumed session",
+          started: "2026-01-01T10:00:00+00:00",
+          duration: 60000,
+          state: "working",
+          text: false,
+          progress: 96,
+        },
+      ],
+      stage: {
+        stage: "Transcribing microphone",
+        recordingMs: 60000,
+        completedRecordingMs: 58000,
+        sessionCompletedMs: 2000,
+        speechMs: 1000,
+        decodedMs: 2000,
+        elapsedMs: 1000,
+        model: "small",
+        backend: "GPU (Vulkan)",
+        vadFallback: false,
+      },
+    },
+    undefined,
+    { recognitionProfile: "auto_detect", language: "auto" },
+  );
+  fireEvent.click(await screen.findByText("Queue"));
+  expect(await screen.findByText(/2\.00×/)).toBeTruthy();
+  expect(screen.queryByText(/58\.00×/)).toBeNull();
+
+  fireEvent.click(await screen.findByText("Settings"));
+  const profile = (await screen.findByLabelText("Recognition profile")) as HTMLSelectElement;
+  fireEvent.change(profile, { target: { value: "explicit_language" } });
+  await screen.findByText("Preferences saved.");
+  const saves = dispatched("save");
+  const last = saves[saves.length - 1];
+  expect(last.recognitionProfile).toBe("explicit_language");
+  expect(last.language).not.toBe("auto");
 });

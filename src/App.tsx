@@ -85,10 +85,22 @@ type Stage = {
   recordingMs: number;
   speechMs: number;
   decodedMs: number;
+  completedRecordingMs?: number;
+  sessionCompletedMs?: number;
   elapsedMs: number;
   model: string;
   backend: string;
   vadFallback: boolean;
+};
+type HardwareProfile = {
+  adapterName?: string | null;
+  dedicatedVramMb: number;
+  totalRamMb: number;
+  cpuThreads: number;
+  gpuWorkerAvailable?: boolean;
+  gpuEnabled?: boolean;
+  recentGpuFailures?: number;
+  recommendationReason: string;
 };
 type Snapshot = {
   items: Item[];
@@ -98,6 +110,9 @@ type Snapshot = {
   gpuWorker?: boolean;
   processor?: string;
   stage?: Stage;
+  hardware?: HardwareProfile;
+  itemsUnchanged?: boolean;
+  libraryRevision?: number;
   status: {
     mode: string;
     ms: number;
@@ -149,7 +164,34 @@ const recognitionProfiles: Record<string, string> = {
   indian_english: "Indian English (Whisper 'en' + domain hints)",
   auto_detect: "Auto-detect language",
   multilingual: "Multilingual / code-switching",
+  explicit_language: "Specific language (manual selection)",
 };
+function reconcileLoadedSettings(
+  raw: Partial<typeof defaults>,
+): typeof defaults {
+  const merged = { ...defaults, ...raw };
+  const language = (merged.language || "en").trim() || "en";
+  let recognitionProfile = (raw.recognitionProfile ?? "").trim();
+  if (!recognitionProfile) {
+    if (language === "auto") recognitionProfile = "auto_detect";
+    else if (language !== "en") recognitionProfile = "explicit_language";
+    else recognitionProfile = "general_english";
+  } else if (
+    (recognitionProfile === "indian_english" ||
+      recognitionProfile === "general_english") &&
+    language !== "en" &&
+    language !== "auto"
+  ) {
+    recognitionProfile = "explicit_language";
+  } else if (recognitionProfile === "explicit_language" && language === "auto") {
+    recognitionProfile = "auto_detect";
+  }
+  return {
+    ...merged,
+    language,
+    recognitionProfile,
+  };
+}
 const vocabularyProfiles: Record<string, string> = {
   general: "General",
   data_engineering: "Data Engineering",
@@ -311,6 +353,8 @@ export default function App() {
     [speakerDraft, setSpeakerDraft] = useState("");
   const player = useRef<HTMLAudioElement>(null),
     libraryRevision = useRef(0),
+    lastSnapshotMeta = useRef({ revision: -1, query: "", audioFiles: false }),
+    hasSnapshot = useRef(false),
     selection = useRef<HTMLDivElement>(null),
     actions = useRef<(i: number) => void>(() => {}),
     dialogRef = useRef<HTMLDialogElement>(null);
@@ -402,7 +446,11 @@ export default function App() {
   }
   useEffect(() => {
     void run(async () => {
-      setCfg({ ...defaults, ...(await call<object>("settings")) });
+      setCfg(
+        reconcileLoadedSettings(
+          (await call<Partial<typeof defaults>>("settings")) || {},
+        ),
+      );
       await refresh();
     });
     const stop = listen<number>("shortcut", (e) => actions.current(e.payload)),
@@ -422,11 +470,49 @@ export default function App() {
     async function poll() {
       try {
         const revision = libraryRevision.current;
+        const currentQuery = page === 1 ? q : "";
+        const wantAudio = page === AUDIO;
+        const wantModels = page === 3;
+        const canSendRevision =
+          hasSnapshot.current &&
+          lastSnapshotMeta.current.revision >= 0 &&
+          lastSnapshotMeta.current.query === currentQuery &&
+          lastSnapshotMeta.current.audioFiles === wantAudio;
         const newData = await call<Snapshot>("snapshot", {
-          query: page === 1 ? q : "",
-          ...(page === AUDIO && { audioFiles: true }),
+          query: currentQuery,
+          ...(wantAudio && { audioFiles: true }),
+          ...(wantModels && { modelsInfo: true }),
+          ...(canSendRevision && {
+            sinceRevision: lastSnapshotMeta.current.revision,
+          }),
         });
-        if (!ended && revision === libraryRevision.current) setData(newData);
+        if (!ended && revision === libraryRevision.current) {
+          if (newData.itemsUnchanged && hasSnapshot.current) {
+            setData((cur) =>
+              cur
+                ? {
+                    ...cur,
+                    ...newData,
+                    items: cur.items,
+                    models: newData.models ?? cur.models,
+                    vad: newData.vad ?? cur.vad,
+                    recommendedModel:
+                      newData.recommendedModel ?? cur.recommendedModel,
+                    hardware: newData.hardware ?? cur.hardware,
+                    space: newData.space ?? cur.space,
+                  }
+                : cur,
+            );
+          } else {
+            lastSnapshotMeta.current = {
+              revision: newData.libraryRevision ?? -1,
+              query: currentQuery,
+              audioFiles: wantAudio,
+            };
+            hasSnapshot.current = true;
+            setData(newData);
+          }
+        }
       } catch (e) {
         if (!ended) fail(String(e));
       }
@@ -1099,29 +1185,35 @@ export default function App() {
                   : "Transcription can continue while recording."}
               </p>
             )}
-            {data?.stage?.stage && (
-              <section className="row mb-4">
-                <div className="grow min-w-0">
-                  <h3>{data.stage.stage}</h3>
-                  <small>
-                    {mname(data.stage.model)} ·{" "}
-                    {data.stage.backend || data.processor || "Local"} ·{" "}
-                    {Math.round(data.stage.speechMs / 1000)}s speech
-                    {data.stage.recordingMs > 0
-                      ? ` / ${clock(data.stage.recordingMs)}`
-                      : ""}
-                    {data.stage.elapsedMs > 500 && data.stage.decodedMs > 0
-                      ? ` · ${(data.stage.decodedMs / data.stage.elapsedMs).toFixed(2)}×`
-                      : ""}
-                  </small>
-                  {data.stage.vadFallback && (
+            {data?.stage?.stage && (() => {
+              const uniqueMs =
+                data.stage.sessionCompletedMs ??
+                data.stage.completedRecordingMs ??
+                data.stage.decodedMs;
+              return (
+                <section className="row mb-4">
+                  <div className="grow min-w-0">
+                    <h3>{data.stage.stage}</h3>
                     <small>
-                      Speech detector missing; using amplitude fallback.
+                      {mname(data.stage.model)} ·{" "}
+                      {data.stage.backend || data.processor || "Local"} ·{" "}
+                      {Math.round(data.stage.speechMs / 1000)}s speech
+                      {data.stage.recordingMs > 0
+                        ? ` / ${clock(data.stage.recordingMs)}`
+                        : ""}
+                      {data.stage.elapsedMs > 500 && uniqueMs > 0
+                        ? ` · ${(uniqueMs / data.stage.elapsedMs).toFixed(2)}×`
+                        : ""}
                     </small>
-                  )}
-                </div>
-              </section>
-            )}
+                    {data.stage.vadFallback && (
+                      <small>
+                        Speech detector missing; using amplitude fallback.
+                      </small>
+                    )}
+                  </div>
+                </section>
+              );
+            })()}
             {!data?.stage?.stage && data?.processor && (
               <p className="note">Processing with {data.processor}</p>
             )}
@@ -1142,6 +1234,22 @@ export default function App() {
               apply to the next transcription. A running job keeps its current
               model.
             </p>
+            {data?.hardware && (
+              <div className="note mb-4">
+                <strong>{data.hardware.adapterName || "CPU inference"}</strong>
+                {" · "}
+                {data.hardware.dedicatedVramMb > 0
+                  ? `${data.hardware.dedicatedVramMb} MB VRAM · `
+                  : ""}
+                {data.hardware.totalRamMb} MB RAM · {data.hardware.cpuThreads}{" "}
+                threads
+                {data.hardware.recommendationReason && (
+                  <small className="block">
+                    {data.hardware.recommendationReason}
+                  </small>
+                )}
+              </div>
+            )}
             <section>
               {models.map((m) => (
                 <div className="row" key={m.id}>
@@ -1408,17 +1516,36 @@ export default function App() {
                   value={cfg.recognitionProfile}
                   onChange={(e) => {
                     const nextProfile = e.target.value;
-                    const nextLang =
+                    if (
                       nextProfile === "auto_detect" ||
                       nextProfile === "multilingual"
-                        ? "auto"
-                        : "en";
-                    run(() =>
-                      save({
-                        recognitionProfile: nextProfile,
-                        language: nextLang,
-                      }),
-                    );
+                    ) {
+                      run(() =>
+                        save({
+                          recognitionProfile: nextProfile,
+                          language: "auto",
+                        }),
+                      );
+                    } else if (
+                      nextProfile === "general_english" ||
+                      nextProfile === "indian_english"
+                    ) {
+                      run(() =>
+                        save({
+                          recognitionProfile: nextProfile,
+                          language: "en",
+                        }),
+                      );
+                    } else if (nextProfile === "explicit_language") {
+                      run(() =>
+                        save({
+                          recognitionProfile: nextProfile,
+                          language: cfg.language === "auto" ? "en" : cfg.language,
+                        }),
+                      );
+                    } else {
+                      run(() => save({ recognitionProfile: nextProfile }));
+                    }
                   }}
                 >
                   {Object.entries(recognitionProfiles).map(([v, l]) => (
@@ -1428,21 +1555,40 @@ export default function App() {
                   ))}
                 </select>
               </label>
-              {cfg.recognitionProfile === "indian_english" && (
-                <div className="row">
-                  <small>
-                    Uses Whisper 'en' language token with accent-aware decoding
-                    and domain hints. No accent conversion.
-                  </small>
-                </div>
-              )}
+              <div className="row">
+                <small>
+                  {cfg.recognitionProfile === "indian_english"
+                    ? "Uses Whisper 'en' language token with accent-aware decoding and domain hints. No accent conversion."
+                    : `Effective Whisper language: ${
+                        cfg.language === "auto"
+                          ? "'auto' (automatic detection)"
+                          : `'${cfg.language}'`
+                      }`}
+                </small>
+              </div>
               <label className="row">
                 Language
                 <select
                   value={cfg.language}
-                  onChange={(e) =>
-                    run(() => save({ language: e.target.value }))
-                  }
+                  onChange={(e) => {
+                    const nextLang = e.target.value;
+                    const nextProfile =
+                      nextLang === "auto"
+                        ? cfg.recognitionProfile === "multilingual"
+                          ? "multilingual"
+                          : "auto_detect"
+                        : nextLang === "en"
+                          ? cfg.recognitionProfile === "indian_english"
+                            ? "indian_english"
+                            : "general_english"
+                          : "explicit_language";
+                    run(() =>
+                      save({
+                        language: nextLang,
+                        recognitionProfile: nextProfile,
+                      }),
+                    );
+                  }}
                 >
                   {Object.entries(languages).map(([v, l]) => (
                     <option value={v} key={v}>
@@ -1932,10 +2078,12 @@ export default function App() {
                       <RefreshCw />
                       {meeting.text ? "Retranscribe" : "Transcribe"}
                     </button>
-                    {cfg.vocabularyEnabled &&
+                    {((cfg.vocabularyEnabled &&
                       (cfg.vocabulary.length > 0 ||
                         (cfg.vocabularyProfile !== "general" &&
-                          cfg.vocabularyProfile !== "custom")) && (
+                          cfg.vocabularyProfile !== "custom"))) ||
+                      (cfg.rememberCorrections &&
+                        cfg.corrections.length > 0)) && (
                       <label className="flex items-center gap-2 text-sm">
                         <input
                           type="checkbox"
@@ -2058,11 +2206,6 @@ export default function App() {
                       onClick={() =>
                         run(async () => {
                           const { heard, preferred } = pendingCorrection;
-                          const nextVocab = cfg.vocabulary.some(
-                            (v) => v.toLowerCase() === preferred.toLowerCase(),
-                          )
-                            ? cfg.vocabulary
-                            : [...cfg.vocabulary, preferred].slice(0, 200);
                           const nextCorr = cfg.corrections.some(
                             (c) =>
                               c.heard.toLowerCase() === heard.toLowerCase() &&
@@ -2074,10 +2217,7 @@ export default function App() {
                                 0,
                                 200,
                               );
-                          await save({
-                            vocabulary: nextVocab,
-                            corrections: nextCorr,
-                          });
+                          await save({ corrections: nextCorr });
                           setPendingCorrection(null);
                         })
                       }

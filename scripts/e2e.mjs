@@ -303,11 +303,25 @@ try {
     const segments = JSON.parse(
       readFileSync(join(folder, "Transcript.json"), "utf8"),
     );
+    let prevMs = 0;
+    for (const s of segments) {
+      assert.ok(s.ms >= prevMs, `non-monotonic segment ms=${s.ms} < prev=${prevMs}`);
+      if (typeof s.end === "number") {
+        assert.ok(s.end >= s.ms, `inverted segment bounds ms=${s.ms} > end=${s.end}`);
+      }
+      prevMs = s.ms;
+    }
+    const dbMatches = segments.filter((s) => /database/i.test(s.text));
+    assert.equal(dbMatches.length, 2, `expected exact 2 database utterances across blocks, got ${dbMatches.length}`);
+    const flatParts = segments.flatMap((s) =>
+      Array.isArray(s.parts) && s.parts.length ? s.parts : [s],
+    );
     for (const t of [0, 28000]) {
       assert.ok(
-        segments.some(
-          (s) => s.ms >= t && s.ms < t + 28000 && /database/i.test(s.text),
+        flatParts.some(
+          (p) => p.ms >= t && p.ms < t + 28000 && /database/i.test(p.text),
         ),
+        `missing database utterance in block starting at ${t}ms: ${JSON.stringify(segments)}`,
       );
     }
     assert.equal(

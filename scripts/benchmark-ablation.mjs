@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 import { once } from "node:events";
 import assert from "node:assert/strict";
 
-// Controlled evaluation harness comparing DeskScribe v0.2.0 and v0.3.0 workers
+// Controlled evaluation harness comparing DeskScribe v0.2.0 baseline and v0.3.1 workers
 // using synthetic local fixtures only (never private recordings or transcripts).
 const evalDir = join(
   process.env.LOCALAPPDATA,
@@ -16,8 +16,8 @@ const evalDir = join(
 mkdirSync(evalDir, { recursive: true });
 
 const v020Gpu = resolve(process.env.V020_GPU || ".superpowers/baseline-020/worker-gpu.exe");
-const v030Gpu = resolve(process.env.V030_GPU || "src-tauri/target/release/worker-gpu.exe");
-const v030Cpu = resolve(process.env.V030_CPU || "src-tauri/target/release/worker.exe");
+const v030Gpu = resolve(process.env.V031_GPU || process.env.V030_GPU || "src-tauri/target/release/worker-gpu.exe");
+const v030Cpu = resolve(process.env.V031_CPU || process.env.V030_CPU || "src-tauri/target/release/worker.exe");
 
 function synthMonoWav(text, outPath) {
   if (existsSync(outPath) && statSync(outPath).size > 100) return;

@@ -219,3 +219,241 @@ pub fn download(dir: &Path, m: Model) -> Result<()> {
     fs::rename(&part, path)?;
     Ok(())
 }
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareProfile {
+    pub adapter_name: Option<String>,
+    pub dedicated_vram_mb: u64,
+    pub total_ram_mb: u64,
+    pub cpu_threads: usize,
+    pub gpu_worker_available: bool,
+    pub gpu_enabled: bool,
+    pub recent_gpu_failures: u32,
+    pub recommendation_reason: String,
+}
+
+pub fn recommend_model(
+    _profile: crate::profiles::RecognitionProfile,
+    hw: &HardwareProfile,
+) -> &'static str {
+    if hw.gpu_worker_available && hw.gpu_enabled && hw.recent_gpu_failures < 2 {
+        if hw.dedicated_vram_mb >= 6144 {
+            "large-v3-turbo"
+        } else if hw.dedicated_vram_mb >= 2048 {
+            "large-v3-turbo-q5_0"
+        } else {
+            "small"
+        }
+    } else if hw.total_ram_mb >= 6144 && hw.cpu_threads >= 6 {
+        "small"
+    } else {
+        "base"
+    }
+}
+
+fn build_recommendation_reason(hw: &HardwareProfile) -> String {
+    let model = recommend_model(crate::profiles::RecognitionProfile::GeneralEnglish, hw);
+    if hw.gpu_worker_available && hw.gpu_enabled && hw.recent_gpu_failures < 2 {
+        let gpu_label = hw.adapter_name.as_deref().unwrap_or("Graphics adapter");
+        match model {
+            "large-v3-turbo" => format!(
+                "{gpu_label} (~{} MB VRAM, Vulkan enabled): Large V3 Turbo gives maximum accuracy.",
+                hw.dedicated_vram_mb
+            ),
+            "large-v3-turbo-q5_0" => format!(
+                "{gpu_label} (~{} MB VRAM, Vulkan enabled): Large V3 Turbo (Q5_0) gives best accuracy within ~1.05 GB VRAM.",
+                hw.dedicated_vram_mb
+            ),
+            _ => format!(
+                "{gpu_label} (~{} MB VRAM): Whisper Small fits low GPU memory without risking out-of-memory errors.",
+                hw.dedicated_vram_mb
+            ),
+        }
+    } else {
+        let model_label = if model == "small" {
+            "Whisper Small"
+        } else {
+            "Whisper Base"
+        };
+        if hw.recent_gpu_failures >= 2 {
+            format!(
+                "CPU mode ({} MB RAM, {} threads) after recent GPU errors: {model_label} gives reliable local transcription.",
+                hw.total_ram_mb, hw.cpu_threads
+            )
+        } else if hw.gpu_worker_available && !hw.gpu_enabled {
+            format!(
+                "CPU mode ({} MB RAM, {} threads, GPU acceleration turned off): {model_label} gives reliable local transcription.",
+                hw.total_ram_mb, hw.cpu_threads
+            )
+        } else {
+            format!(
+                "CPU mode ({} MB RAM, {} threads): {model_label} gives reliable local transcription.",
+                hw.total_ram_mb, hw.cpu_threads
+            )
+        }
+    }
+}
+
+pub fn inspect_hardware(
+    gpu_worker: bool,
+    gpu_enabled: bool,
+    recent_gpu_failures: u32,
+) -> HardwareProfile {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    let total_ram_mb = if unsafe { GlobalMemoryStatusEx(&mut mem) }.is_ok() {
+        mem.ullTotalPhys / (1024 * 1024)
+    } else {
+        0
+    };
+    let cpu_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+
+    let mut adapter_name: Option<String> = None;
+    let mut dedicated_vram_mb: u64 = 0;
+    let mut found_hw_adapter = false;
+
+    if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+            idx += 1;
+            if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                    continue;
+                }
+                let vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
+                let len = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..len])
+                    .trim()
+                    .to_string();
+                if !found_hw_adapter || vram_mb > dedicated_vram_mb {
+                    found_hw_adapter = true;
+                    dedicated_vram_mb = vram_mb;
+                    adapter_name = if name.is_empty() { None } else { Some(name) };
+                }
+            }
+        }
+    }
+
+    let mut hw = HardwareProfile {
+        adapter_name,
+        dedicated_vram_mb,
+        total_ram_mb,
+        cpu_threads,
+        gpu_worker_available: gpu_worker,
+        gpu_enabled,
+        recent_gpu_failures,
+        recommendation_reason: String::new(),
+    };
+    hw.recommendation_reason = build_recommendation_reason(&hw);
+    hw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profiles::RecognitionProfile;
+
+    fn sample_hw(
+        dedicated_vram_mb: u64,
+        total_ram_mb: u64,
+        cpu_threads: usize,
+        gpu_worker_available: bool,
+        gpu_enabled: bool,
+        recent_gpu_failures: u32,
+    ) -> HardwareProfile {
+        HardwareProfile {
+            adapter_name: Some("NVIDIA RTX 500 Ada Generation Laptop GPU".to_string()),
+            dedicated_vram_mb,
+            total_ram_mb,
+            cpu_threads,
+            gpu_worker_available,
+            gpu_enabled,
+            recent_gpu_failures,
+            recommendation_reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn recommend_model_adapts_to_vram_ram_gpu_pref_and_failures() {
+        let high_vram = sample_hw(8192, 16384, 8, true, true, 0);
+        assert_eq!(
+            recommend_model(RecognitionProfile::GeneralEnglish, &high_vram),
+            "large-v3-turbo"
+        );
+
+        let mid_vram = sample_hw(4096, 16384, 8, true, true, 0);
+        assert_eq!(
+            recommend_model(RecognitionProfile::IndianEnglish, &mid_vram),
+            "large-v3-turbo-q5_0"
+        );
+
+        let min_turbo_vram = sample_hw(2048, 8192, 8, true, true, 0);
+        assert_eq!(
+            recommend_model(RecognitionProfile::Multilingual, &min_turbo_vram),
+            "large-v3-turbo-q5_0"
+        );
+
+        let low_vram_igpu = sample_hw(1024, 16384, 8, true, true, 0);
+        assert_eq!(
+            recommend_model(RecognitionProfile::GeneralEnglish, &low_vram_igpu),
+            "small"
+        );
+
+        let gpu_disabled = sample_hw(8192, 16384, 8, true, false, 0);
+        assert_eq!(
+            recommend_model(RecognitionProfile::GeneralEnglish, &gpu_disabled),
+            "small"
+        );
+
+        let cpu_only_low_ram = sample_hw(4096, 4096, 4, false, true, 0);
+        assert_eq!(
+            recommend_model(RecognitionProfile::GeneralEnglish, &cpu_only_low_ram),
+            "base"
+        );
+
+        let cpu_fallback_after_failures = sample_hw(4096, 16384, 8, true, true, 2);
+        assert_eq!(
+            recommend_model(
+                RecognitionProfile::IndianEnglish,
+                &cpu_fallback_after_failures
+            ),
+            "small"
+        );
+
+        let low_spec_after_failures = sample_hw(4096, 4096, 4, true, true, 3);
+        assert_eq!(
+            recommend_model(
+                RecognitionProfile::GeneralEnglish,
+                &low_spec_after_failures
+            ),
+            "base"
+        );
+    }
+
+    #[test]
+    fn inspect_hardware_reports_valid_ram_and_cpu_without_panicking() {
+        let gpu_hw = inspect_hardware(true, true, 0);
+        assert!(gpu_hw.total_ram_mb > 0);
+        assert!(gpu_hw.cpu_threads >= 1);
+        assert!(!gpu_hw.recommendation_reason.is_empty());
+
+        let cpu_hw = inspect_hardware(false, false, 2);
+        assert_eq!(cpu_hw.total_ram_mb, gpu_hw.total_ram_mb);
+        assert_eq!(cpu_hw.cpu_threads, gpu_hw.cpu_threads);
+        assert!(!cpu_hw.recommendation_reason.is_empty());
+    }
+}

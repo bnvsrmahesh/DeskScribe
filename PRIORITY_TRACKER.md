@@ -1,63 +1,31 @@
-# DeskScribe v0.3.0 Priority Tracker
+# DeskScribe v0.3.1 Issue Resolution Matrix & Priority Tracker
 
 Status legend:
-- **Verified**: Implemented and verified via automated tests, builds, E2E desktop tests, and/or controlled benchmarks in `.worktrees/v0.3.0`.
-- **Evaluated and Rejected**: Evaluated with evidence; intentionally not adopted in v0.3.0.
-- **Deferred with Justification**: Researched and documented; gated behind explicit approval (large downloads / new runtime / future milestone).
+- **Verified**: Root cause reproduced with a failing RED test, fixed cleanly, verified GREEN with post-fix tests and/or benchmarks.
+- **Evaluated and Rejected**: Measured with controlled evidence; intentionally excluded to protect quality, offline builds, or latency.
+- **Deferred with Justification**: Documented cleanly and gated behind explicit user approval for large downloads or runtime changes.
 
-## P0 — Critical Foundation
+## v0.3.1 Issue Resolution Matrix (P0–P3)
 
-| ID | Requirement | Status | Implementation & Evidence |
-| :--- | :--- | :--- | :--- |
-| P0.1 | Baseline accuracy and performance benchmarking | Verified | v0.2.0 baselines vs v0.3.0 measured across 5 GGML models, `noisy_clicks_silence_28s`, `sparse`, and 16-speaker `MonsoonASR` (`MODEL_EVALUATION.md`, `PERFORMANCE_REPORT.md`) |
-| P0.2 | Indian English recognition architecture (no accent conversion) | Verified | `src-tauri/src/profiles.rs` (`RecognitionProfile`), forced `"en"` token hygiene (never `"en-IN"`), UI disclosure in `App.tsx`, zero accent conversion |
-| P0.3 | Intelligent local Silero VAD per channel | Verified | `ggml-silero-v6.2.0.bin` (SHA-256 verified) + `vad::plan_speech_spans`, hysteresis `[0.35, 0.50]`, `96 ms` min speech, quiet RMS rescue, graceful fallback (`worker.rs` + `tests/inference.rs`) |
-| P0.4 | High-quality anti-aliasing audio resampling | Verified | Pure-Rust Blackman-windowed sinc resampler (`timeline::resample_to_16k`), 3 Rust unit tests + measured `-0.88` pp WER improvement on real `44.1 kHz` MonsoonASR clips |
-| P0.5 | Speech-aware segmentation & boundary chunking | Verified | `vad::compact_spans` + `remap_segment`, `2 s` pre-roll/lookahead, `clip_segment_to_valid_window`, `dedupe_boundary_into`, `chunk-v3` SQLite checkpoints |
-| P0.6 | Silence elimination from inference processing | Verified | `28 s` noise+clicks dropped from `2` calls / `56,000 ms` / `2` false lines to **`0` calls / `0 ms` / `0` lines** (`3.37 s` cold) |
-| P0.7 | Non-speech artifact and hallucination reduction | Verified | `suppress_nst`, `clean_segments` evidence gate removing `[Silence]`/`[Music]`/`[BLANK_AUDIO]`/loops while keeping genuine `"silence"`, `"Yes"`, `"Okay"`, `"Thank you"` |
-| P0.8 | Timestamp preservation & checkpoint compatibility | Verified | `remap_segment`, `chunk-v3` fingerprint, 30 s–120 m accelerated VAD timeline test, and `scripts/e2e.mjs` restart recovery across 28 s boundary |
-| P0.9 | Protection of genuine short & quiet speech | Verified | `[0.28, 0.50)` quiet RMS rescue + short replies (`Yes`, `No`, `Okay`, `Right`, `Sure`, `Go ahead`) verified in Rust & benchmark runs |
-| P0.10 | Protection of existing recordings & user data | Verified | Schema `PRAGMA` migration in `library.rs`, zero-speech `[]` exclusion in `retention.rs` (`tests/retention.rs`), active-queue delete protection |
-
-## P1 — Recognition Accuracy
-
-| ID | Requirement | Status | Implementation & Evidence |
-| :--- | :--- | :--- | :--- |
-| P1.1 | Whisper Large V3 Turbo Q5 evaluation | Verified | Benchmarked across synthetic & MonsoonASR (`1,074–1,115 MiB` VRAM, 0 term errors on Indian business clip, recommended for technical/4 GB GPU) |
-| P1.2 | Vaani-1 Indian English ASR evaluation | Deferred with Justification | Researched (`RESEARCH_FINDINGS.md`); confirmed training overlap with Svarah/Monsoon and no pre-built GGML Q5 weight; deferred behind weight conversion/approval |
-| P1.3 | Improved Whisper decoding | Verified | `suppress_nst`, `set_tokens` hints without CString leak, bounded per-channel context, selective BeamSearch retry (`Balanced` / `High`) |
-| P1.4 | Adaptive microphone preprocessing | Verified | `src-tauri/src/preprocess.rs` (clean-track `Auto` bypass, `80 Hz` HPF, soft-expander NR, AGC, `0.92` limiter, ch0 only, 4 Rust tests + noisy-hum benchmark) |
-| P1.5 | WebRTC / RNNoise audio processing evaluation | Evaluated and Rejected | Pure-Rust zero-dependency `preprocess.rs` chosen over WebRTC C++ / RNNoise to keep `--locked` offline builds simple without degrading clean tracks |
-| P1.6 | Echo detection & microphone bleed reduction | Verified | Cross-channel `1500 ms` timing, pre-AGC normalized RMS, and bigram overlap flagging (`possibleEcho`) verified in `tests/inference.rs` and `e2e.mjs` |
-| P1.7 | Custom vocabulary & domain profiles | Verified | 8 presets (`VOCABULARY_PROFILES`), local terms + clear dialog + per-meeting `Disable vocabulary for this meeting` + 0 false insertions on unrelated audio |
-| P1.8 | Selective second-pass recognition | Verified | Conditional `BeamSearch(3)`/`BeamSearch(5)` retry in `worker.rs` keeping higher `mean_logprob` candidate without unconditionally decoding twice |
-| P1.9 | Transcript cleanup & paragraph grouping | Verified | Adjacent same-speaker utterances merged preserving seekable `parts[]`, stale `parts` cleared cleanly upon manual editing (`App.test.tsx`) |
-| P1.10 | Honest source & speaker attribution | Verified | `"Computer audio"` output default + `"Me"` mic label across viewer, copy, search, export, and `e2e.mjs` |
-
-## P2 — Intelligent Optimization & Usability
-
-| ID | Requirement | Status | Implementation & Evidence |
-| :--- | :--- | :--- | :--- |
-| P2.1 | User-approved correction learning | Verified | Opt-in `"Remember this correction?"` banner and local Settings correction list (`App.test.tsx`, `profiles.rs`) |
-| P2.2 | Intelligent model recommendations | Verified | `Model::metadata()` & hardware RAM/VRAM estimates + `Recommended` badge in Models (`App.test.tsx`) |
-| P2.3 | Fast, Balanced & High Accuracy modes | Verified | Distinct greedy, selective-retry, and beam-search configs verified in `worker.rs` and benchmarked in `ablation-final.json` |
-| P2.4 | Faster-Whisper & CUDA evaluation | Evaluated and Rejected | `RESEARCH_FINDINGS.md`: requires Python + multi-GB CUDA/cuDNN bundling; retained native `whisper.cpp` Vulkan + AVX2 CPU fallback |
-| P2.5 | GPU initialization & CPU AVX2 optimization | Verified | Fixed CMake `GGML_NATIVE=OFF` + `/O2` + `GGML_AVX2=ON` + `vad_threads=1` + `compact_spans` (`32.32 s` CPU fallback on Turbo Q5 vs `143 s` pre-optimization) |
-| P2.6 | Single GPU worker retained safely | Verified | Single Vulkan GPU worker retained (`67.09 s` / `2,063 MiB` vs 2 workers `84.75 s` / `3,612 MiB` in `compare-workers.mjs`) |
-| P2.7 | Advanced queue & stage visibility | Verified | Stage, speech duration, model, backend (`GPU (Vulkan)` / `CPU`), and speed card in Queue (`App.test.tsx`) |
-| P2.8 | Recognition uncertainty highlighting | Verified | Low-confidence spans flagged `Uncertain · Replay to verify` with toggleable highlight in Settings |
-| P2.9 | Hardware-aware configuration docs | Verified | GPU & CPU defaults and model recommendations documented in `MODEL_EVALUATION.md` & `INSTALLATION.md` |
-| P2.10 | Performance analytics reports | Verified | Full before/after ablation reported in `PERFORMANCE_REPORT.md` & `ACCURACY_REPORT.md` |
-
-## P3 — Advanced Capabilities & Release Delivery
-
-| ID | Requirement | Status | Implementation & Evidence |
-| :--- | :--- | :--- | :--- |
-| P3.1 | Local speaker diarization evaluation | Deferred with Justification | `pyannote-rs` / `sherpa-onnx` documented in `RESEARCH_FINDINGS.md`; deferred behind optional ONNX model-pack approval |
-| P3.2 | Individual remote speaker ID | Deferred with Justification | Deferred with P3.1 until reliable overlap-safe diarization weights are approved |
-| P3.3 | Manual speaker renaming | Verified | Consistent per-meeting speaker rename (`rename_speaker` IPC) preserving original version 1 (`App.test.tsx`) |
-| P3.4 | Consistent speaker labels | Verified | `"Me"` & `"Computer audio"` / renamed speaker persisted in DB `versions`, search & exports |
-| P3.5 | Neural speech enhancement (DeepFilterNet) | Deferred with Justification | Evaluated in `RESEARCH_FINDINGS.md`; deferred behind model licensing/runtime size check |
-| P3.6 | Multilingual & code-switching profiles | Verified | Separate `auto_detect` and `multilingual` profiles resolving to Whisper `"auto"` without silent translation |
-| P3.7 | Offline `v0.3.0` packaging (`out/0.3.0/`) | Verified | NSIS setup, portable ZIP, clean source ZIP, `SHA256SUMS.txt`, `audit-release.mjs`, `privacy.ps1`, and `e2e.mjs` verified |
+| ID | Issue / Requirement | Status | Root Cause & Fix Implemented | Verification Evidence |
+|---|---|---|---|---|
+| **P0.1** | Auto-detect and Multilingual returned empty transcripts | Verified | `worker.rs::build_params` set `set_detect_language(true)` alongside `set_language(None)`, causing `whisper.cpp:6812-6826` to exit after language ID. Fixed to `set_language(Some("auto"))` + `set_detect_language(false)` with `set_translate(false)`. | `tests/worker_p0.rs` (`auto_detect_and_multilingual_transcribe_real_speech_using_worker_bin`), `MonsoonASR` `v031_q5_auto_detect_balanced` (16 speakers, 10.59% WER / 5.25% CER) |
+| **P0.2** | Explicit Language setting overridden by profile & legacy migration dropped non-English | Verified | Added `RecognitionProfile::ExplicitLanguage`, `canonical_language_code`, and `reconcile_profile_and_language` (`profiles.rs`, `policy.rs`, `queue.rs`); normalized `"en-IN"` -> `"en"`; synchronized Settings `<select>` controls and startup reconciliation in `App.tsx`. | `profiles::tests` (5 tests), `queue::tests::legacy_v020_hindi...`, `App.test.tsx` (explicit Hindi/French/Tamil + legacy reload tests) |
+| **P0.3** | Boundary deduplication dropped real speech, numbers/negation, and inverted timestamps | Verified | Fixed `jobs.rs::dedupe_boundary_into` to require genuine boundary overlap (`<= prev_end + 120`), strict full-prefix match (protecting `"seven"`/`"eight"`, `"15"`/`"50"`, `"approved"`/`"did not approve"`), real shared overlap for exact repeats (`"Yes."`/`"Yes."`), Unicode combining mark preservation for Indic scripts, and `ms <= end` bounds clamping. | `jobs::tests::boundary_dedupe_protects_repeats...`, `tests/inference.rs` (`||` assertion split into independent monotonic & positive-duration checks), `scripts/e2e.mjs` |
+| **P0.4** | Duplication within overlapping internal VAD speech groups | Verified | Added `jobs::reconcile_group_overlap` invoked in `worker.rs` across consecutive `CompactGroup` slices sharing original-timeline overlap intervals. | `jobs::tests::reconcile_group_overlap...`, `tests/inference.rs` (`vad_compact_spans...` 30s–30m & `reconcile_group_overlap...`) |
+| **P0.5** | Unsafe automatic audio deletion on legacy `[Silence]` / `[BLANK_AUDIO]` / corrupt rows | Verified | Tightened `library::has_speech_text` using `is_exact_non_speech_annotation` & Unicode word checks; added transactional `Library::delete_auto_retained` re-verifying `state='ready'`, no failures, and parsed `has_speech_text`; wired `retention::remove` to it without modifying legacy transcripts. | `tests/retention.rs` (30/90/180d & disabled tests), `tests/library.rs::delete_auto_retained_protects...` |
+| **P0.6** | Tokenizer capacity safety UB (`whisper-rs` / `whisper.cpp`) | Verified | Proven from `whisper.cpp:3272-3316` that token count `<= text.len()`. Added `clamp_utf8_bytes` (`<= 4096` bytes), `\0` stripping, and `safe_tokenize` passing `cap = clamped.len() + 64 >= 128` before `cap_tokens`. | `worker::tests::oversized_vocab_and_unicode_context_tokenize_safely...`, `tests/worker_p0.rs::multilingual_200_term_vocab_with_unicode_does_not_crash_worker` |
+| **P0.7** | Aggressive bracketed substring cleanup dropped real speech (`"(Please pause the recording)"`) | Verified | Replaced substring check with `jobs::is_exact_non_speech_annotation` (closed <= 3-word non-speech lexicon) keeping all spoken clauses and parenthetical speech intact while still removing `[Silence]`, `[Music]`, `[BLANK_AUDIO]`. | `jobs::tests::clean_segments_preserves_parenthetical_and_spoken_phrases` (12 preserved + 3 removed) |
+| **P1.1** | Resumed worker lost per-channel context across 28s checkpoints | Verified | Added `"initialContext"` config field, `v2` `{segments, context, vadState}` checkpoint format (backward compatible with array chunks), and 3.5s gap expiry parity in `worker.rs` + `queue.rs`. | `tests/worker_p1.rs::uninterrupted_and_resumed_worker_runs_produce_identical_second_block_with_context`, `queue::tests::extract_checkpoint_chunk...` |
+| **P1.2** | Silero VAD runtime failures masked & mis-fingerprinted | Verified | Added `"vadState"` (`"silero"` \| `"fallback"` \| `"disabled"`) in `worker.rs` stats; tracked runtime fallback digest `"vad:fallback"` in `queue.rs` so fallback chunks never impersonate verified Silero checkpoints. | `tests/worker_p1.rs::corrupt_silero_vad_reports_fallback_state_explicitly`, `queue::tests::resumed_chunk_passes_saved_channel_context_and_marks_vad_fallback_digest` |
+| **P1.3** | Remembered corrections leaked permanently into `vocabulary` | Verified | Separated `cfg.corrections` from `cfg.vocabulary` in `App.tsx`, added `profiles::build_active_hints` & independent `rememberCorrections` gating in `queue.rs`, and showed `"Disable vocabulary for this meeting"` when only active corrections exist. | `App.test.tsx::remembered corrections stay separate...`, `profiles::tests::build_active_hints...`, `queue::tests::remember_corrections_toggle...` |
+| **P1.4** | Non-causal echo heuristic flagged earlier mic replies as echo | Verified | Added normalized causal cross-channel correlation `cross_channel_echo_corr` (`echoCorr`) in `worker.rs` and enforced causal playback ordering + short-utterance RMS/correlation gating in `jobs::merge`. | `tests/inference.rs::causal_echo_detection_covers_all_p1_4_scenarios` (8 scenarios), `worker::tests::cross_channel_echo_corr...`, `jobs::tests::merge_causal_echo...` |
+| **P2.1** | Repeated full transcript JSON parsing on 200ms snapshot polls | Verified | Persisted `has_text`/`has_speech` INTEGER columns on `meetings` with idempotent migration/backfill + atomic `revision` counter (`library.rs`), `sinceRevision`/`modelsInfo` fast-path (`main.rs`), and incremental UI state updates (`App.tsx`). | `tests/library.rs` (`legacy_database_migrates...` + `library_list_scales_from_10_to_5000...`: `100` meetings in **1.85 ms**, `5,000` in **64.14 ms** vs 136–149 ms v0.3.0), `App.test.tsx` |
+| **P2.2** | Repeated worker spawn & model reload overhead per meeting | Verified | Implemented persistent `"multiJob": true` session loop (`worker.rs`) with fresh per-job `WhisperState`/`channel_context`/`vocab_tokens`, `WarmWorker` pooling + `90s` idle VRAM release + immediate interrupt/quit cleanup (`queue.rs`, `main.rs`). | `tests/worker_p2.rs::multi_job_warm_worker_handles_consecutive_jobs...`, `queue::tests::warm_key...`, `scripts/benchmark-phases.mjs` (5 jobs: **46.69 s -> 29.41 s**, **1.59× speedup**) |
+| **P2.3** | Speed display rewarded dual-channel & retry bloat | Verified | Added unique `completedRecordingMs` to `StageInfo` (`queue.rs`) decoupled from `decodedMs`, and updated `App.tsx` Queue card to compute `completedRecordingMs / elapsedMs`. | `queue::tests::stage_telemetry_tracks_completed_recording_ms...`, `App.test.tsx::Queue speed uses unique completedRecordingMs...` |
+| **P2.4** | `highlightUncertain` toggle invalidated checkpoints & didn't work retroactively | Verified | Removed `highlight_uncertain` gate in `worker.rs` (always persists `uncertain` metadata) and removed `highlightUncertain` from `queue.rs` `base_fingerprint`. | `tests/worker_p2.rs::worker_always_emits_uncertain_metadata...`, `queue::tests::highlight_uncertain_toggle_preserves_checkpoint_compatibility` |
+| **P2.5** | Static model recommendation ignored adapter VRAM / RAM / failures | Verified | Added DXGI (`CreateDXGIFactory1`) adapter VRAM + `GlobalMemoryStatusEx` RAM + CPU thread inspection + GPU failure-aware `recommend_model` (`models.rs`, `Cargo.toml`, `main.rs`) and UI explanation card (`App.tsx`). | `models::tests::recommend_model_adapts...`, `models::tests::inspect_hardware...`, `App.test.tsx::Models view displays hardware summary...` |
+| **P3.1–P3.2** | Indian English research, `vaani-1-asr` feasibility & controlled evaluation | Verified / Deferred | Verified `sorika-labs/vaani-1-asr` (`Apache-2.0`, Whisper Large V3 Turbo weights, no official GGML Q5 release; large conversion deferred pending explicit approval). Executed single-variable `MonsoonASR` + synthetic business benchmarks via tracked `scripts/benchmark-indian-english.mjs`. | `RESEARCH_FINDINGS.md`, `INDIAN_ENGLISH_RECOGNITION.md`, `MODEL_EVALUATION.md`, `ACCURACY_REPORT.md` |
+| **P3.3** | Tracked reproducible benchmark suite | Verified | Committed portable `scripts/benchmark-indian-english.mjs`, `scripts/benchmark-phases.mjs`, `scripts/benchmark-ablation.mjs` alongside `scripts/evaluation.ps1`, `scripts/compare-workers.mjs`, and `tests/library.rs` scale bench. | Privacy Tree & Release scans clean (0 local paths) |
+| **P3.4** | Packet vs streaming resampling evaluation (`timeline.rs`) | Evaluated and Rejected | Measured 20 ms `48 kHz -> 16 kHz` `Timeline::push` packets vs continuous sinc resampling: **RMSE = 0.000183 (-74.7 dB), max step = 0.002295 (-52.8 dB)**; retained lock-free packet architecture cleanly. | `timeline::tests::packet_boundary_resampling_vs_continuous_sinc_measurement`, `AUDIO_PREPROCESSING.md` |
+| **P3.5** | Expanded test matrix (95+ checks), v0.3.1 packaging & multi-pass review | Verified | Bumped cleanly to `0.3.1`, packaged NSIS/portable/source ZIPs into `out/0.3.1/` with `SHA256SUMS.txt`, expanded Rust + Vitest + WebDriver `e2e.mjs` suites (>110 automated checks), passed privacy/Gitleaks & whole-branch review. | `out/0.3.1/SHA256SUMS.txt`, `TEST_REPORT.md`, `SUPERPOWERS_EXECUTION_LOG.md` |

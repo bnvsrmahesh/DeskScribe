@@ -260,3 +260,363 @@ fn corrupted_partial_does_not_block_other_meetings() {
     assert_eq!(db.list("").unwrap().len(), 1);
     assert_ne!(db.list("").unwrap()[0]["state"], "recording");
 }
+#[test]
+fn delete_auto_retained_protects_non_speech_corrupt_and_non_ready_while_manual_delete_works() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Library::open(temp.path().into()).unwrap();
+    let make_wav = |id: i64| {
+        let wav = db.dir(id).unwrap().join("Audio.wav");
+        std::fs::write(&wav, [5; 64]).unwrap();
+        wav
+    };
+    let state_of = |id: i64| -> String {
+        db.list("")
+            .unwrap()
+            .into_iter()
+            .find(|m| m["id"] == id)
+            .unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    assert!(!has_speech_text(&json!(null)));
+    assert!(!has_speech_text(&json!({})));
+    assert!(!has_speech_text(&json!([])));
+    assert!(!has_speech_text(&json!([{"ms":0,"speaker":"Me","text":"   \n "}])));
+    assert!(!has_speech_text(&json!([{"ms":0,"speaker":"Me","text":"... --- !!!"}])));
+    assert!(!has_speech_text(&json!([{"ms":0,"speaker":"Me","text":"[Silence]"}])));
+    assert!(!has_speech_text(&json!([{"ms":0,"speaker":"Me","text":"[BLANK_AUDIO]"}])));
+    assert!(!has_speech_text(&json!([{"ms":0,"speaker":"Me","text":"[Music]"}])));
+    assert!(has_speech_text(&json!([{"ms":0,"speaker":"Me","text":"Please maintain silence."}])));
+
+    // 1. Annotation-only [Silence] transcript is rejected by delete_auto_retained,
+    //    leaves Audio.wav and legacy version intact, yet manual delete(id, true, false) succeeds.
+    let silence_id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+    let silence_wav = make_wav(silence_id);
+    db.finish(silence_id, 1000, false).unwrap();
+    db.publish(
+        silence_id,
+        &json!([{"ms":0,"speaker":"Me","text":"[Silence]"}]),
+        false,
+    )
+    .unwrap();
+    let err = db.delete_auto_retained(silence_id).unwrap_err();
+    assert!(err.to_string().contains("no verified speech transcript"));
+    assert!(silence_wav.exists());
+    assert_eq!(state_of(silence_id), "ready");
+    assert_eq!(
+        db.segments(silence_id, false).unwrap(),
+        json!([{"ms":0,"speaker":"Me","text":"[Silence]"}])
+    );
+    db.delete(silence_id, true, false).unwrap();
+    assert!(!silence_wav.exists());
+    assert_eq!(state_of(silence_id), "archived");
+
+    // 2. Corrupt JSON and non-array JSON are rejected by delete_auto_retained.
+    let corrupt_id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+    let corrupt_wav = make_wav(corrupt_id);
+    db.finish(corrupt_id, 1000, false).unwrap();
+    db.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO versions(meeting,content,edited) VALUES(?,'not-json{',0)",
+            [corrupt_id],
+        )
+        .unwrap();
+    db.state(corrupt_id, "ready", 100).unwrap();
+    assert!(db.delete_auto_retained(corrupt_id).is_err());
+    assert!(corrupt_wav.exists());
+    assert_eq!(state_of(corrupt_id), "ready");
+
+    let non_array_id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+    let non_array_wav = make_wav(non_array_id);
+    db.finish(non_array_id, 1000, false).unwrap();
+    db.db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO versions(meeting,content,edited) VALUES(?,'{\"text\":\"hello\"}',0)",
+            [non_array_id],
+        )
+        .unwrap();
+    db.state(non_array_id, "ready", 100).unwrap();
+    assert!(db.delete_auto_retained(non_array_id).is_err());
+    assert!(non_array_wav.exists());
+
+    // 3. Non-ready states (failed, interrupted, queued, working) are rejected even with prior speech.
+    for target_state in ["failed", "interrupted", "queued", "working"] {
+        let id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+        let wav = make_wav(id);
+        db.finish(id, 1000, false).unwrap();
+        db.publish(
+            id,
+            &json!([{"ms":0,"speaker":"Me","text":"Prior verified speech."}]),
+            false,
+        )
+        .unwrap();
+        if target_state == "failed" {
+            db.state(id, "working", 0).unwrap();
+            db.fail_job(id, "Disk error").unwrap();
+        } else {
+            db.state(id, target_state, 0).unwrap();
+        }
+        assert!(db.delete_auto_retained(id).is_err());
+        assert!(wav.exists());
+        assert_eq!(state_of(id), target_state);
+    }
+
+    // 4. Genuine speech in ready state without job failure is removed by delete_auto_retained.
+    let genuine_id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+    let genuine_wav = make_wav(genuine_id);
+    db.finish(genuine_id, 1000, false).unwrap();
+    db.publish(
+        genuine_id,
+        &json!([{"ms":0,"speaker":"Me","text":"Please maintain silence."}]),
+        false,
+    )
+    .unwrap();
+    db.delete_auto_retained(genuine_id).unwrap();
+    assert!(!genuine_wav.exists());
+    assert_eq!(state_of(genuine_id), "archived");
+    assert_eq!(
+        db.segments(genuine_id, false).unwrap(),
+        json!([{"ms":0,"speaker":"Me","text":"Please maintain silence."}])
+    );
+}
+
+#[test]
+fn legacy_database_migrates_speech_metadata_and_list_ignores_unparseable_versions_without_parsing() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_dir = temp.path().join("Database");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let db_path = db_dir.join("library.sqlite");
+    let root = temp.path().join("Recordings").to_string_lossy().into_owned();
+
+    // 1. Create a v0.2.0-era SQLite database without has_text / has_speech columns.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             PRAGMA foreign_keys=ON;
+             CREATE TABLE meetings(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 root TEXT NOT NULL,
+                 folder TEXT NOT NULL,
+                 started TEXT NOT NULL,
+                 title TEXT NOT NULL DEFAULT '',
+                 duration INTEGER DEFAULT 0,
+                 state TEXT DEFAULT 'recording',
+                 progress INTEGER DEFAULT 0,
+                 warning TEXT DEFAULT '',
+                 options TEXT NOT NULL DEFAULT '{}',
+                 UNIQUE(root,folder)
+             );
+             CREATE TABLE versions(
+                 id INTEGER PRIMARY KEY,
+                 meeting INTEGER REFERENCES meetings(id) ON DELETE CASCADE,
+                 content TEXT NOT NULL,
+                 edited INTEGER NOT NULL
+             );
+             CREATE TABLE job_failures(
+                 meeting INTEGER PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+                 reason TEXT NOT NULL
+             );
+             CREATE TABLE job_chunks(
+                 meeting INTEGER REFERENCES meetings(id) ON DELETE CASCADE,
+                 done INTEGER NOT NULL,
+                 digest BLOB NOT NULL,
+                 content TEXT NOT NULL,
+                 PRIMARY KEY(meeting,done)
+             );
+             CREATE VIRTUAL TABLE searchable USING fts5(body);",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO meetings(id,root,folder,started,title,duration,state,progress) VALUES(1,?,?,?,?,1000,'ready',100)",
+            rusqlite::params![root, "2026-01-01/10-00-01", "2026-01-01T10:00:01+00:00", "Silence meeting"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO versions(meeting,content,edited) VALUES(1,?,0)",
+            [json!([{"ms":0,"speaker":"Me","text":"[Silence]"}]).to_string()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO meetings(id,root,folder,started,title,duration,state,progress) VALUES(2,?,?,?,?,2000,'ready',100)",
+            rusqlite::params![root, "2026-01-01/10-00-02", "2026-01-01T10:00:02+00:00", "Budget meeting"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO versions(meeting,content,edited) VALUES(2,?,0)",
+            [json!([{"ms":0,"speaker":"Me","text":"Budget approved."}]).to_string()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO meetings(id,root,folder,started,title,duration,state,progress) VALUES(3,?,?,?,?,3000,'ready',100)",
+            rusqlite::params![root, "2026-01-01/10-00-03", "2026-01-01T10:00:03+00:00", "Corrupt meeting"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO versions(meeting,content,edited) VALUES(3,'corrupt-not-json{',0)",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO meetings(id,root,folder,started,title,duration,state,progress) VALUES(4,?,?,?,?,4000,'saved',0)",
+            rusqlite::params![root, "2026-01-01/10-00-04", "2026-01-01T10:00:04+00:00", "Saved meeting"],
+        )
+        .unwrap();
+    }
+
+    // 2. Re-open with Library::open to trigger schema migration + backfill.
+    let db = Library::open(temp.path().into()).unwrap();
+
+    // 3. Verify legacy schema was migrated with has_text and has_speech columns.
+    let columns: Vec<String> = {
+        let conn = db.db.lock().unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(meetings)").unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert!(
+        columns.iter().any(|c| c == "has_text"),
+        "meetings table must have migrated has_text column, found: {columns:?}"
+    );
+    assert!(
+        columns.iter().any(|c| c == "has_speech"),
+        "meetings table must have migrated has_speech column, found: {columns:?}"
+    );
+
+    // 4. Verify db.list("") returns migrated hasSpeech/text values without parsing versions.content.
+    let rows = db.list("").unwrap();
+    let row_by_id = |list: &[serde_json::Value], id: i64| -> serde_json::Value {
+        list.iter().find(|r| r["id"] == id).unwrap().clone()
+    };
+
+    let m1 = row_by_id(&rows, 1);
+    assert_eq!(m1["text"], true);
+    assert_eq!(m1["hasSpeech"], false);
+
+    let m2 = row_by_id(&rows, 2);
+    assert_eq!(m2["text"], true);
+    assert_eq!(m2["hasSpeech"], true);
+
+    let m3 = row_by_id(&rows, 3);
+    assert_eq!(m3["text"], true);
+    assert_eq!(m3["hasSpeech"], false);
+
+    let m4 = row_by_id(&rows, 4);
+    assert_eq!(m4["text"], false);
+    assert_eq!(m4["hasSpeech"], false);
+
+    // Overwrite Meeting 2's raw versions.content with an unparseable sentinel;
+    // db.list("") must not parse versions.content and must keep reporting persisted metadata.
+    db.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE versions SET content = 'UNEXPECTED_LIVE_JSON_READ' WHERE meeting = 2",
+            [],
+        )
+        .unwrap();
+    let after_overwrite = db.list("").unwrap();
+    let m2_after = row_by_id(&after_overwrite, 2);
+    assert_eq!(m2_after["text"], true);
+    assert_eq!(m2_after["hasSpeech"], true);
+
+    // 5. Measure db.list("") latency across 200 synthetic ~15 KB transcript meetings (~3 MB total).
+    let bench_temp = tempfile::tempdir().unwrap();
+    let bench_db = Library::open(bench_temp.path().into()).unwrap();
+    let mut segments = Vec::with_capacity(120);
+    for idx in 0..120 {
+        segments.push(json!({
+            "ms": idx * 1000,
+            "speaker": if idx % 2 == 0 { "Me" } else { "Remote Participants" },
+            "text": "Quarterly engineering review covering latency budgets, audio capture reliability, and database query optimization."
+        }));
+    }
+    let large_transcript = serde_json::Value::Array(segments);
+    let approx_json_bytes = serde_json::to_string_pretty(&large_transcript).unwrap().len();
+    assert!(
+        approx_json_bytes >= 14_000,
+        "expected ~15 KB transcript JSON, got {approx_json_bytes} bytes"
+    );
+
+    let base_time = chrono::DateTime::parse_from_rfc3339("2026-01-02T09:00:00+00:00").unwrap();
+    for i in 0..200_i64 {
+        let id = bench_db
+            .reserve(base_time + chrono::Duration::seconds(i))
+            .unwrap();
+        bench_db.finish(id, 120_000, false).unwrap();
+        bench_db.publish(id, &large_transcript, false).unwrap();
+    }
+
+    let start = std::time::Instant::now();
+    let listed = bench_db.list("").unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(listed.len(), 200);
+    assert!(
+        listed
+            .iter()
+            .all(|row| row["text"] == true && row["hasSpeech"] == true)
+    );
+    eprintln!(
+        "db.list(\"\") across 200 meetings (~{} bytes JSON each, ~{} KB total) took {:?}",
+        approx_json_bytes,
+        (approx_json_bytes * 200) / 1024,
+        elapsed
+    );
+}
+
+#[test]
+fn library_list_scales_from_10_to_5000_meetings_without_json_parsing() {
+    use std::time::Instant;
+    let large_transcript = serde_json::json!(
+        (0..120)
+            .map(|idx| json!({
+                "ms": idx * 1000,
+                "speaker": if idx % 2 == 0 { "Me" } else { "Computer audio" },
+                "text": "Quarterly review covering latency budgets, transcription reliability, and query optimization."
+            }))
+            .collect::<Vec<_>>()
+    );
+    let raw_json = serde_json::to_string_pretty(&large_transcript).unwrap();
+    let mut timings = Vec::new();
+    for count in [10usize, 100, 500, 1000, 5000] {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = Library::open(temp.path().into()).unwrap();
+        {
+            let mut db = lib.db.lock().unwrap();
+            let tx = db.transaction().unwrap();
+            for i in 1..=count {
+                tx.execute(
+                    "INSERT INTO meetings(id,root,folder,started,title,duration,state,progress,has_text,has_speech) VALUES(?,'C:\\rec',?,'2026-01-01T10:00:00+00:00',?,120000,'ready',100,1,1)",
+                    rusqlite::params![i as i64, format!("2026-01-01/10-00-{i:04}"), format!("Meeting {i}")],
+                ).unwrap();
+                tx.execute(
+                    "INSERT INTO versions(meeting,content,edited) VALUES(?,?,0)",
+                    rusqlite::params![i as i64, raw_json],
+                ).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let t0 = Instant::now();
+        let rows = lib.list("").unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(rows.len(), count);
+        assert_eq!(rows[0]["hasSpeech"], true);
+        timings.push((count, ms));
+    }
+    eprintln!("[P2.1 scale benchmark] db.list(\"\") timings (ms): {timings:?}");
+    let ms_100 = timings.iter().find(|(c, _)| *c == 100).unwrap().1;
+    assert!(ms_100 < 50.0, "100-meeting list took {ms_100:.2} ms (expected << 50 ms)");
+}

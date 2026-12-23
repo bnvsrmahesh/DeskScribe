@@ -1,27 +1,25 @@
-# Accuracy Report & Indian English Evaluation — DeskScribe v0.3.0
+# Accuracy Report & Indian English Evaluation — DeskScribe v0.3.1
 
-## Confirmed v0.2.0 Defects Resolved
+## v0.3.1 Accuracy & Recognition Restorations
 
-1. **Silence & click hallucinations (`jobs.rs`, `bin/worker.rs`)**: Replaced bare `< 0.0005` amplitude gating with per-channel Silero VAD (`ggml-silero-v6.2.0.bin`), hysteresis `[0.35, 0.50]`, `96 ms` minimum speech duration, `suppress_nst`, and evidence-based cleanup. False segments on 28 s click+noise silence tracks dropped from `2` (`"[silence] [ Silence ]"`) to **`0`**, and false segments across two silent blocks in the 140 s ablation dropped from `4` to **`0`**, while preserving genuine spoken `"silence"`, `"Yes"`, `"Okay"`, and `"Thank you"`.
-2. **28-second boundary splits (`worker.rs`, `jobs.rs`, `queue.rs`)**: Added `2 s` pre-roll + `2 s` lookahead framing, `clip_segment_to_valid_window` (preventing loss of segments crossing `done` into lookahead+), multi-candidate `dedupe_boundary`, and `chunk-v3` checkpointing. On the 140 s held-out fixture, `v0.2.0` lost `"Ramesh and Priya reviewed three hundred forty PostgreSQL shards"`, whereas `v0.3.0` preserved the full sentence.
-3. **Aliasing from boxcar averaging (`timeline.rs`)**: Replaced boxcar averaging with a pure-Rust Blackman-windowed sinc anti-aliasing resampler (`resample_to_16k`), verified by unit tests and measured on real `44.1 kHz` MonsoonASR Indian English audio (`-0.88` pp WER improvement).
-4. **Adaptive mic preprocessing (`preprocess.rs`, `worker.rs`)**: Applied in-memory on channel `0` only (`Computer audio` channel `1` stays untouched; `Audio.wav` is never altered; echo RMS uses pre-AGC levels). Preserved quiet replies (`gain = 0.16`) under `50 Hz` hum (`2400`) + noise (`260`) with `100%` of spoken short replies and `"did not approve"` negation intact.
-5. **Indian English, technical vocabulary & echo (`profiles.rs`, `jobs.rs`, `App.tsx`)**: Enforced valid `"en"` Whisper token for `indian_english` / `general_english`, 8 domain/Indian-business presets, local custom vocabulary, opt-in `"Remember this correction?"` memory, consistent speaker renaming, `"Computer audio"` output labels, and cross-channel echo flagging (`possibleEcho`).
+1. **Auto-detect & Multilingual Fixed (`worker.rs`)**: Removed `set_detect_language(true)` early-return bug. On 16 real held-out speakers in `VoiceArena/MonsoonASR-Open-ASR-leaderboard-en-IN` (`127.62 s`), `v031_q5_auto_detect_balanced` went from **`0` segments (`v0.3.0`)** to **10.59% WER / 5.25% CER** with `0` false channel-1 lines (taking `165.1 s` total vs `89.65 s` for explicit `"en"` `General English` / `90.15 s` for `Indian English` due to per-span language scoring).
+2. **Explicit Language Precedence (`profiles.rs`, `queue.rs`, `App.tsx`)**: Restored honor for explicit languages (`"hi"`, `"te"`, `"ta"`, `"fr"`, etc.) and automatic migration of `v0.2.0` non-English settings via `ExplicitLanguage` and `reconcile_profile_and_language`, while continuing to normalize `"en-IN"` -> `"en"`.
+3. **Speech Preservation at Boundaries, Intra-Block Splits & Cleanup (`jobs.rs`, `worker.rs`)**:
+   - Protected genuine repeated replies (`"Yes."` / `"Yes."` across gap), conflicting numbers (`"seven"` vs `"eight"`, `"15 lakh"` vs `"50 lakh"`), negations (`"approved"` vs `"did not approve"`), parenthetical clauses (`"(Please pause the recording)"`), Indic Unicode matras, and `ms <= end` timestamp invariants.
+   - Verified deterministic continuous vs resumed recognition parity across 28 s checkpoints via `initialContext` + `v2` payloads (`tests/worker_p1.rs` + `scripts/e2e.mjs`).
+   - Added causal acoustic echo correlation (`echoCorr`) + short-utterance RMS gating (`tests/inference.rs` 8 scenarios).
 
-## Held-Out & Controlled Accuracy Evidence
+## Held-Out & Controlled Accuracy Evidence (`v0.3.1` Re-Verified)
 
 ### Real Human Indian English (`VoiceArena/MonsoonASR-Open-ASR-leaderboard-en-IN`, CC-BY-4.0)
-- **Scope**: 16 unique held-out speakers (Tamil Nadu, Karnataka, multiple states & phones), `127.62 s` total real `44.1 kHz` spontaneous speech (~340 reference words), paired with a silent channel 1:
+- **Scope**: 16 unique held-out speakers, `127.62 s` real `44.1 kHz` spontaneous speech:
   - `v0.2.0` Boxcar `small`: **9.12% WER** (`5.17%` CER), `32` calls
-  - `v0.2.0` Boxcar `medium`: **5.59% WER** (`2.51%` CER), `32` calls
-  - `v0.3.0` Sinc `small` (`indian_english`, `balanced`): **10.88% WER** (`5.91%` CER), `16` calls (**-51.6% decoded ms**)
-  - `v0.3.0` Boxcar `large-v3-turbo-q5_0` (`indian_english`, `balanced`): **11.47% WER** (`6.36%` CER)
-  - `v0.3.0` Sinc `large-v3-turbo-q5_0` (`general_english`, `balanced`): **10.00% WER** (`5.40%` CER)
-  - `v0.3.0` Sinc `large-v3-turbo-q5_0` (`indian_english`, `balanced`): **10.59% WER** (`5.54%` CER)
-  - `v0.3.0` Sinc `medium` (`indian_english`, `balanced`): **8.24% WER**
-  - **Honest limitation observed**: On casual everyday speech with filler hesitations (`"ahh"`, `"aah"`) and zero technical/Indian business jargon, business glossary prompt conditioning slightly raised WER (`+0.59` to `+2.65` pp). For general casual conversations, `General English` (plus `Medium` or `Large V3 Turbo Q5`) is preferable, while `Indian English` + custom vocabulary should be enabled for technical/business meetings (with per-meeting `Disable vocabulary for this meeting` toggle).
+  - `v0.3.1` Sinc `large-v3-turbo-q5_0` (`general_english`, `balanced`): **10.00% WER** (`5.40%` CER), `17` calls (`89.65 s`)
+  - `v0.3.1` Sinc `large-v3-turbo-q5_0` (`indian_english`, `balanced`): **10.59% WER** (`5.54%` CER), `17` calls (`90.15 s`)
+  - `v0.3.1` Sinc `large-v3-turbo-q5_0` (`auto_detect`, `balanced`): **10.59% WER** (`5.25%` CER), `17` calls (`165.10 s`) — **restored from 0 segments**
+  - **Guidance preserved**: On casual conversational audio without domain jargon, `General English` avoids glossary prompt bias; enable `Indian English` + custom vocabulary for business/technical meetings (or toggle `Disable vocabulary for this meeting`).
 
-### Controlled Indian Names, Numbers (`lakh`/`crore`, `15`/`50`), Negation & Tech Vocabulary
+### Controlled Technical, Indian Business, Negation & Silence Evidence (`v0.3.1` Re-Verified)
 - **Business/Tech test sentence** (*"Ramesh and Priya from Bengaluru reviewed fifteen lakh rupees and fifty crore budget with Karthik and Ananya in Hyderabad using Snowflake, Databricks, PostgreSQL, Kubernetes, UPI, GST, and CI/CD before Friday."*):
   - `large-v3-turbo-q5_0` (`indian_english` + vocabulary) captured **100% of proper names** (`Ramesh`, `Priya`, `Karthik`, `Ananya`), **100% of cities** (`Bengaluru`, `Hyderabad`), **100% of Indian units** (`lakh`, `crore`), **100% of tech/financial terms** (`Snowflake`, `Databricks`, `PostgreSQL`, `Kubernetes`, `UPI`, `GST`), and numeric values (`15`, `50`), yielding `9.68%` raw string WER solely due to digit formatting (`"15"` vs `"fifteen"`, `"50"` vs `"fifty"`, `"CI slash CD"` vs `"CI/CD"`).
 - **Noisy quiet-mic + short-reply + negation test** (*"Yes. No. Okay. Right. Sure. Go ahead. We did not approve fifty thousand, only fifteen thousand."* under `50 Hz` hum + noise at `0.16` gain):

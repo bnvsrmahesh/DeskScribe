@@ -1,6 +1,6 @@
 [package]
 name = "meeting-assistant"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 default-run = "meeting-assistant"
 
@@ -24,7 +24,7 @@ reqwest = {version="0.12", default-features=false, features= ["native-tls", "blo
 rfd = "0.15"
 fs2 = "0.4"
 anyhow = "1"
-windows = {version="0.62",features= ["ApplicationModel_DataTransfer", "Foundation", "Win32_Foundation", "Win32_System_Performance", "Win32_UI_WindowsAndMessaging", "Win32_System_RemoteDesktop", "Win32_UI_Shell", "Win32_UI_Controls"] }
+windows = {version="0.62",features= ["ApplicationModel_DataTransfer", "Foundation", "Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging", "Win32_System_RemoteDesktop", "Win32_UI_Shell", "Win32_UI_Controls"] }
 
 [dev-dependencies]
 tempfile = "3"
