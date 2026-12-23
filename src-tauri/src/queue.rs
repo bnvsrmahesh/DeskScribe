@@ -224,14 +224,33 @@ fn with_fallback<T>(
     run(false)
 }
 
+fn finish_transcription_job(db: &Library, id: i64, result: &Value) -> Result<()> {
+    if !crate::library::has_speech_text(result)
+        && db
+            .segments(id, false)
+            .ok()
+            .is_some_and(|prev| crate::library::has_speech_text(&prev))
+    {
+        let _ = db.checkpoint(id, 1, None);
+        anyhow::bail!(notice(
+            "Retranscription returned no speech. Kept the existing transcript; check language, model, or audio settings."
+        ));
+    }
+    db.publish(id, result, false).map_err(|e| {
+        anyhow::anyhow!(public_message(
+            &e,
+            "Unable to save the transcript. Check disk space and folder access.",
+        ))
+    })
+}
+
 fn transcribe(db: &Library, rt: &Runtime, id: i64, cfg: &Value) -> Result<()> {
     rt.set_stage("Analyzing audio");
     let result = with_fallback(rt, cfg, gpu_available(), |gpu| {
         recognize(db, rt, id, cfg, gpu)
     })?;
     rt.set_stage("Saving results");
-    db.publish(id, &result, false)
-        .map_err(|_| notice("Unable to save the transcript. Check disk space and folder access."))
+    finish_transcription_job(db, id, &result)
 }
 
 fn take_matching_warm_worker(rt: &Runtime, key: &WarmKey, allow_warm: bool) -> Option<WarmWorker> {
@@ -1483,5 +1502,32 @@ mod tests {
             db4.list("").unwrap()[0]["warning"].as_str().unwrap_or("").is_empty(),
             "expected no empty-decode warning under fallback mode"
         );
+    }
+
+    #[test]
+    fn finish_transcription_job_clears_chunks_and_preserves_prior_usable_transcript_on_empty_result() {
+        let (_temp, db, id) = fixture();
+        let usable = json!([
+            {"source": 0, "ms": 0, "end": 1200, "speaker": "Me", "text": "Confirmed speaker transcript."}
+        ]);
+        db.publish(id, &usable, false).unwrap();
+        db.enqueue(id).unwrap();
+        assert_eq!(db.claim().unwrap(), Some(id));
+        db.checkpoint(
+            id,
+            1000,
+            Some(crate::library::JobChunk {
+                done: 1000,
+                digest: vec![1, 2, 3],
+                content: "[]".into(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(db.chunks(id).unwrap().len(), 1);
+
+        let err = finish_transcription_job(&db, id, &json!([])).unwrap_err();
+        assert!(err.to_string().contains("Kept the existing transcript"));
+        assert!(db.chunks(id).unwrap().is_empty());
+        assert_eq!(db.segments(id, false).unwrap(), usable);
     }
 }

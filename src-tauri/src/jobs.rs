@@ -296,7 +296,7 @@ fn dedupe_into_with_mode(
                 if prev_end.saturating_add(10_000) < ms {
                     break;
                 }
-                if ms > prev_end {
+                if ms >= prev_end {
                     continue;
                 }
                 if let OverlapMode::IntraGroup { start_ms, end_ms } = mode {
@@ -928,5 +928,37 @@ mod tests {
             assert!(ms <= end, "ms {ms} <= end {end}");
             assert!(end <= 28_000, "end {end} must never exceed original max_end 28000");
         }
+    }
+
+    #[test]
+    fn touching_28s_boundary_consecutive_replies_preserve_first_reply() {
+        // High #4: consecutive replies touching exactly at 28,000 ms (prev_end == ms)
+        // share zero audio overlap, so neither reply may be dropped or merged away.
+        let mut boundary = vec![segment(0, 27_600, 28_000, "Yes.")];
+        dedupe_boundary_into(
+            &mut boundary,
+            vec![segment(0, 28_000, 29_200, "Yes, I agree.")],
+        );
+        assert_eq!(
+            boundary.len(),
+            2,
+            "first reply ending at 28,000 ms must remain when next reply starts at 28,000 ms: {boundary:?}"
+        );
+        assert_eq!(boundary[0]["text"], "Yes.");
+        assert_eq!(boundary[1]["text"], "Yes, I agree.");
+
+        let mut touching_groups = vec![segment(0, 27_500, 28_000, "Go ahead.")];
+        reconcile_group_overlap(
+            &mut touching_groups,
+            vec![segment(0, 28_000, 29_000, "Go ahead with deployment.")],
+            28_000,
+            28_000,
+        );
+        assert_eq!(
+            touching_groups.len(),
+            2,
+            "touching VAD groups at 28,000 ms must preserve first reply: {touching_groups:?}"
+        );
+        assert_eq!(touching_groups[0]["text"], "Go ahead.");
     }
 }

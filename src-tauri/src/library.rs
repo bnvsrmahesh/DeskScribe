@@ -30,15 +30,47 @@ pub fn has_speech_text(lines: &Value) -> bool {
     let Some(arr) = lines.as_array() else {
         return false;
     };
-    arr.iter().any(|item| {
+    if arr.is_empty() {
+        return false;
+    }
+    let mut found_speech = false;
+    for item in arr {
+        if !item.is_object() {
+            return false;
+        }
+        let Some(ms) = item["ms"].as_u64() else {
+            return false;
+        };
+        if let Some(end_val) = item.get("end") {
+            let Some(end) = end_val.as_u64() else {
+                return false;
+            };
+            if end < ms {
+                return false;
+            }
+        }
+        let Some(who) = item["speaker"].as_str() else {
+            return false;
+        };
+        let trimmed_who = who.trim();
+        if trimmed_who.is_empty() || who.len() >= 256 {
+            return false;
+        }
         let Some(text) = item["text"].as_str() else {
             return false;
         };
+        if text.len() >= 65536 {
+            return false;
+        }
         let trimmed = text.trim();
-        !trimmed.is_empty()
+        if !trimmed.is_empty()
             && !crate::jobs::is_exact_non_speech_annotation(trimmed)
             && !crate::jobs::normalized_words(trimmed).is_empty()
-    })
+        {
+            found_speech = true;
+        }
+    }
+    found_speech
 }
 
 pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
@@ -385,10 +417,75 @@ impl Library {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         for (id, audio_only) in pending {
-            if self.delete(id, audio_only, false).is_err() {
+            if audio_only {
+                let manual = self
+                    .job_options(id)
+                    .ok()
+                    .is_some_and(|o| o["manualArchive"] == true);
+                if manual {
+                    if self.delete(id, true, false).is_err() {
+                        self.warn(
+                            id,
+                            "Removal incomplete. Check storage access and restart to retry.",
+                        )?;
+                    }
+                    continue;
+                }
+                let wav_exists = match self.dir(id).and_then(|d| Ok(d.join("Audio.wav").try_exists()?))
+                {
+                    Ok(exists) => exists,
+                    Err(_) => {
+                        self.warn(
+                            id,
+                            "Removal incomplete. Check storage access and restart to retry.",
+                        )?;
+                        continue;
+                    }
+                };
+                if !wav_exists {
+                    self.connection()?.execute(
+                        "UPDATE meetings SET state='archived' WHERE id=? AND state='archiving'",
+                        [id],
+                    )?;
+                    continue;
+                }
+                let verified = {
+                    let db = self.connection()?;
+                    verified_speech_for_archive(&db, id).unwrap_or(false)
+                };
+                if verified {
+                    if self
+                        .delete_inner(id, true, false, SpeechCheck::ArchivingVerified)
+                        .is_err()
+                    {
+                        self.warn(
+                            id,
+                            "Removal incomplete. Check storage access and restart to retry.",
+                        )?;
+                    }
+                } else {
+                    let mut db = self.connection()?;
+                    let tx = db.transaction()?;
+                    let has_failure: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM job_failures WHERE meeting=?)",
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    let restored_state = if has_failure { "failed" } else { "ready" };
+                    tx.execute(
+                        "UPDATE meetings SET state=?,has_speech=0,warning=? WHERE id=? AND state='archiving'",
+                        params![
+                            restored_state,
+                            "Protected audio preserved; interrupted automatic removal was cancelled.",
+                            id
+                        ],
+                    )?;
+                    tx.commit()?;
+                }
+            } else if self.delete(id, false, false).is_err() {
                 self.warn(
                     id,
-                    "Removal incomplete. Check storage access and restart to finish.",
+                    "Removal incomplete. Check storage access and restart to retry.",
                 )?;
             }
         }
@@ -568,6 +665,7 @@ impl Library {
         Ok(serde_json::from_str(&text)?)
     }
     pub fn publish(&self, id: i64, lines: &Value, edited: bool) -> Result<()> {
+        use rusqlite::OptionalExtension;
         let dir = self.dir(id)?;
         let text = render(lines, false)?;
         let raw = serde_json::to_string_pretty(lines)?;
@@ -575,6 +673,23 @@ impl Library {
         let has_speech: i64 = if has_speech_text(lines) { 1 } else { 0 };
         let mut db = self.connection()?;
         let tx = db.transaction()?;
+        if !edited && has_speech == 0 {
+            let latest: Option<String> = tx
+                .query_row(
+                    "SELECT content FROM versions WHERE meeting=? ORDER BY id DESC LIMIT 1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if latest
+                .and_then(|prev| serde_json::from_str::<Value>(&prev).ok())
+                .is_some_and(|prev_val| has_speech_text(&prev_val))
+            {
+                anyhow::bail!(notice(
+                    "Retranscription returned no speech. Kept the existing transcript; check language, model, or audio settings."
+                ));
+            }
+        }
         if edited {
             ensure!(tx.query_row(
                 "SELECT state IN ('ready','failed','archived') FROM meetings WHERE id=?",
@@ -602,52 +717,39 @@ impl Library {
         Ok(())
     }
     pub fn delete(&self, id: i64, audio_only: bool, discard: bool) -> Result<()> {
-        self.delete_inner(id, audio_only, discard, false)
+        self.delete_inner(id, audio_only, discard, SpeechCheck::None)
     }
     pub fn delete_auto_retained(&self, id: i64) -> Result<()> {
-        self.delete_inner(id, true, false, true)
+        self.delete_inner(id, true, false, SpeechCheck::ReadyVerified)
     }
     fn delete_inner(
         &self,
         id: i64,
         audio_only: bool,
         discard: bool,
-        require_verified_speech: bool,
+        speech_check: SpeechCheck,
     ) -> Result<()> {
-        use rusqlite::OptionalExtension;
         let dir = self.dir(id)?;
         let mut db = self.connection()?;
         let tx = db.transaction()?;
-        let state: String =
-            tx.query_row("SELECT state FROM meetings WHERE id=?", [id], |r| r.get(0))?;
-        if require_verified_speech {
-            ensure!(
-                state == "ready",
-                notice("Recording protected: no verified speech transcript.")
-            );
-            let has_failure: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM job_failures WHERE meeting=?)",
-                [id],
-                |r| r.get(0),
-            )?;
-            ensure!(
-                !has_failure,
-                notice("Recording protected: no verified speech transcript.")
-            );
-            let latest: Option<String> = tx
-                .query_row(
-                    "SELECT content FROM versions WHERE meeting=? ORDER BY id DESC LIMIT 1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let verified_speech = latest
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .is_some_and(|parsed| parsed.is_array() && has_speech_text(&parsed));
-            ensure!(
-                verified_speech,
-                notice("Recording protected: no verified speech transcript.")
-            );
+        let (state, opts_raw): (String, String) =
+            tx.query_row("SELECT state,options FROM meetings WHERE id=?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        match speech_check {
+            SpeechCheck::None => {}
+            SpeechCheck::ReadyVerified => {
+                ensure!(
+                    state == "ready" && verified_speech_for_archive(&tx, id)?,
+                    notice("Recording protected: no verified speech transcript.")
+                );
+            }
+            SpeechCheck::ArchivingVerified => {
+                ensure!(
+                    state == "archiving" && verified_speech_for_archive(&tx, id)?,
+                    notice("Recording protected: no verified speech transcript.")
+                );
+            }
         }
         ensure!(state != "working" && (state != "recording" || discard));
         let manifest = dir.join("Metadata.json");
@@ -661,14 +763,32 @@ impl Library {
         }
         if audio_only {
             ensure!(state == "ready" || state == "archiving");
-            tx.execute("UPDATE meetings SET state='archiving' WHERE id=?", [id])?;
+            let mut opts: Value = serde_json::from_str(&opts_raw).unwrap_or(json!({}));
+            if !opts.is_object() {
+                opts = json!({});
+            }
+            if speech_check == SpeechCheck::None {
+                opts["manualArchive"] = json!(true);
+                tx.execute(
+                    "UPDATE meetings SET state='archiving',options=? WHERE id=?",
+                    params![serde_json::to_string(&opts)?, id],
+                )?;
+            } else {
+                tx.execute("UPDATE meetings SET state='archiving' WHERE id=?", [id])?;
+            }
             tx.commit()?;
             self.bump();
             let wav = dir.join("Audio.wav");
             if wav.try_exists()? {
                 fs::remove_file(wav)?;
             }
-            db.execute("UPDATE meetings SET state='archived' WHERE id=?", [id])?;
+            if let Some(map) = opts.as_object_mut() {
+                map.remove("manualArchive");
+            }
+            db.execute(
+                "UPDATE meetings SET state='archived',options=? WHERE id=?",
+                params![serde_json::to_string(&opts)?, id],
+            )?;
             self.bump();
         } else {
             // Commit the user's deletion request before any irreversible filesystem change.
@@ -704,6 +824,35 @@ impl Library {
         Ok(())
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpeechCheck {
+    None,
+    ReadyVerified,
+    ArchivingVerified,
+}
+
+fn verified_speech_for_archive(conn: &Connection, id: i64) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let has_failure: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM job_failures WHERE meeting=?)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if has_failure {
+        return Ok(false);
+    }
+    let latest: Option<String> = conn
+        .query_row(
+            "SELECT content FROM versions WHERE meeting=? ORDER BY id DESC LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(latest
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|parsed| has_speech_text(&parsed)))
+}
+
 pub fn render(lines: &Value, markdown: bool) -> Result<String> {
     let mut out = String::new();
     for item in lines

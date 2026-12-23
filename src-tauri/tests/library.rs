@@ -620,3 +620,236 @@ fn library_list_scales_from_10_to_5000_meetings_without_json_parsing() {
     let ms_100 = timings.iter().find(|(c, _)| *c == 100).unwrap().1;
     assert!(ms_100 < 50.0, "100-meeting list took {ms_100:.2} ms (expected << 50 ms)");
 }
+
+#[test]
+fn recover_protects_interrupted_older_archiving_on_non_speech_or_malformed_audio() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Library::open(temp.path().into()).unwrap();
+
+    // Simulate an interrupted automatic deletion started by an older version:
+    // state='archiving' (options='{}' without manualArchive marker) on a [Silence] meeting.
+    let id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+    let dir = db.dir(id).unwrap();
+    std::fs::write(dir.join("Audio.wav"), [1u8; 64]).unwrap();
+    db.finish(id, 4000, false).unwrap();
+    db.publish(
+        id,
+        &json!([{"ms": 0, "end": 4000, "speaker": "Computer audio", "text": "[Silence]"}]),
+        false,
+    )
+    .unwrap();
+    db.db
+        .lock()
+        .unwrap()
+        .execute("UPDATE meetings SET state='archiving', options='{}' WHERE id=?", [id])
+        .unwrap();
+
+    // On restart, recover() must NOT delete protected Audio.wav or mark it archived!
+    db.recover().unwrap();
+    assert!(
+        dir.join("Audio.wav").is_file(),
+        "protected Audio.wav must survive recover() from an interrupted old archiving state"
+    );
+    let row = &db.list("").unwrap()[0];
+    assert_eq!(row["state"], "ready");
+
+    // Genuine verified speech left in 'archiving' WITHOUT manualArchive (e.g. interrupted v0.3.1
+    // auto-delete on verified speech) still finishes cleanly.
+    let genuine_id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+    let genuine_dir = db.dir(genuine_id).unwrap();
+    std::fs::write(genuine_dir.join("Audio.wav"), [2u8; 64]).unwrap();
+    db.finish(genuine_id, 4000, false).unwrap();
+    db.publish(
+        genuine_id,
+        &json!([{"ms": 0, "end": 4000, "speaker": "Me", "text": "Genuine speech here."}]),
+        false,
+    )
+    .unwrap();
+    db.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE meetings SET state='archiving', options='{}' WHERE id=?",
+            [genuine_id],
+        )
+        .unwrap();
+    db.recover().unwrap();
+    assert!(!genuine_dir.join("Audio.wav").exists());
+    let genuine_row = db
+        .list("")
+        .unwrap()
+        .into_iter()
+        .find(|r| r["id"] == genuine_id)
+        .unwrap();
+    assert_eq!(genuine_row["state"], "archived");
+
+    // Interrupted explicit manual audio-only deletion on [Silence] still finishes on restart:
+    // hold an open handle on Audio.wav so fs::remove_file fails with sharing violation right
+    // after committing `state='archiving'` and `manualArchive=true`.
+    let manual_id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+    let manual_dir = db.dir(manual_id).unwrap();
+    let manual_wav = manual_dir.join("Audio.wav");
+    std::fs::write(&manual_wav, [3u8; 64]).unwrap();
+    db.finish(manual_id, 4000, false).unwrap();
+    db.publish(
+        manual_id,
+        &json!([{"ms": 0, "end": 4000, "speaker": "Computer audio", "text": "[Silence]"}]),
+        false,
+    )
+    .unwrap();
+    let hold = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&manual_wav)
+            .unwrap()
+    };
+    assert!(db.delete(manual_id, true, false).is_err());
+    drop(hold);
+    db.recover().unwrap();
+    assert!(
+        !manual_wav.exists(),
+        "interrupted manual audio-only delete should finish after restart"
+    );
+
+    // Unavailable storage/folder during recover() of an 'archiving' row must keep state='archiving'
+    // and warn instead of silently marking it 'archived'.
+    let offline_id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+    db.finish(offline_id, 4000, false).unwrap();
+    db.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE meetings SET state='archiving', options='{}', root=? WHERE id=?",
+            rusqlite::params![
+                temp.path().join("MissingDrive").to_string_lossy().as_ref(),
+                offline_id
+            ],
+        )
+        .unwrap();
+    db.recover().unwrap();
+    let offline_row = db
+        .list("")
+        .unwrap()
+        .into_iter()
+        .find(|r| r["id"] == offline_id)
+        .unwrap();
+    assert_eq!(offline_row["state"], "archiving");
+    assert_eq!(
+        offline_row["warning"],
+        "Removal incomplete. Check storage access and restart to retry."
+    );
+}
+
+#[test]
+fn malformed_transcript_missing_timestamps_or_speaker_never_qualifies_for_auto_deletion() {
+    // Missing ms / speaker / invalid bounds / empty speaker must be rejected by has_speech_text.
+    for bad in [
+        json!([{"text": "Hello team, welcome."}]),
+        json!([{"ms": 100, "text": "Missing speaker"}]),
+        json!([{"speaker": "Me", "text": "Missing timestamp"}]),
+        json!([{"ms": -10, "speaker": "Me", "text": "Negative timestamp"}]),
+        json!([{"ms": 100, "speaker": "   ", "text": "Blank speaker"}]),
+        json!([{"ms": 500, "end": 100, "speaker": "Me", "text": "Inverted end"}]),
+        json!([{"ms": 0, "speaker": "Me", "text": "Valid first"}, {"text": "Malformed second"}]),
+    ] {
+        assert!(
+            !has_speech_text(&bad),
+            "malformed transcript must return has_speech_text=false: {bad}"
+        );
+    }
+
+    // Legacy v0.2.0 format without explicit `end` but valid `ms`, `speaker`, `text` remains valid.
+    assert!(has_speech_text(&json!([
+        {"ms": 0, "speaker": "Me", "text": "Please maintain silence."}
+    ])));
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = Library::open(temp.path().into()).unwrap();
+    let id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+    let dir = db.dir(id).unwrap();
+    std::fs::write(dir.join("Audio.wav"), [9u8; 64]).unwrap();
+    db.finish(id, 4000, false).unwrap();
+    {
+        let conn = db.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO versions(meeting,content,edited) VALUES(?, '{\"0\":0}', 0)",
+            [id],
+        )
+        .ok();
+        // Store a malformed JSON array missing `ms` and `speaker` directly in versions + stale has_speech=1
+        conn.execute("DELETE FROM versions WHERE meeting=?", [id]).unwrap();
+        conn.execute(
+            "INSERT INTO versions(meeting,content,edited) VALUES(?, '[{\"text\":\"Hello team\"}]', 0)",
+            [id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE meetings SET state='ready', has_text=1, has_speech=1 WHERE id=?",
+            [id],
+        )
+        .unwrap();
+    }
+    assert!(
+        db.delete_auto_retained(id).is_err(),
+        "delete_auto_retained must reject malformed transcript missing timestamp/speaker"
+    );
+    assert!(dir.join("Audio.wav").is_file());
+}
+
+#[test]
+fn empty_retranscription_never_replaces_usable_current_transcript() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Library::open(temp.path().into()).unwrap();
+    let id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+    let dir = db.dir(id).unwrap();
+    std::fs::write(dir.join("Audio.wav"), [4u8; 64]).unwrap();
+    db.finish(id, 5000, false).unwrap();
+
+    let usable = json!([
+        {"source": 0, "ms": 0, "end": 2200, "speaker": "Me", "text": "Approved release notes."}
+    ]);
+    db.publish(id, &usable, false).unwrap();
+    let orig_json = std::fs::read_to_string(dir.join("Transcript.json")).unwrap();
+    let orig_txt = std::fs::read_to_string(dir.join("Transcript.txt")).unwrap();
+
+    // Simulate failed retranscription returning [] while meeting is queued/working.
+    db.enqueue(id).unwrap();
+    assert_eq!(db.claim().unwrap(), Some(id));
+    assert!(
+        db.publish(id, &json!([]), false).is_err(),
+        "empty retranscription must not overwrite a usable current transcript"
+    );
+    assert!(
+        db.publish(
+            id,
+            &json!([{"source": 0, "ms": 0, "end": 1000, "speaker": "Me", "text": "[Silence]"}]),
+            false
+        )
+        .is_err(),
+        "annotation-only retranscription must not overwrite a usable current transcript"
+    );
+
+    // Current version, search index, and exported transcript files must remain intact.
+    assert_eq!(db.segments(id, false).unwrap(), usable);
+    assert_eq!(std::fs::read_to_string(dir.join("Transcript.json")).unwrap(), orig_json);
+    assert_eq!(std::fs::read_to_string(dir.join("Transcript.txt")).unwrap(), orig_txt);
+    assert_eq!(db.list("Approved").unwrap().len(), 1);
+
+    // Retranscribing an annotation-only [Silence] transcript into clean [] remains allowed.
+    let silence_id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+    let silence_dir = db.dir(silence_id).unwrap();
+    std::fs::write(silence_dir.join("Audio.wav"), [5u8; 64]).unwrap();
+    db.finish(silence_id, 5000, false).unwrap();
+    db.publish(
+        silence_id,
+        &json!([{"source": 1, "ms": 0, "end": 5000, "speaker": "Computer audio", "text": "[Silence]"}]),
+        false,
+    )
+    .unwrap();
+    db.enqueue(silence_id).unwrap();
+    assert_eq!(db.claim().unwrap(), Some(silence_id));
+    db.publish(silence_id, &json!([]), false).unwrap();
+    assert_eq!(db.segments(silence_id, false).unwrap(), json!([]));
+}
