@@ -2,11 +2,12 @@
 use anyhow::{Result, ensure};
 use meeting_assistant::{
     audio::Command,
+    classification::{LexicalSuggestionEngine, Thresholds},
     control_lock,
     device_monitor::{self, DeviceMonitor},
     devices,
     library::{Library, atomic, render, valid_root},
-    models, policy,
+    models, policy, project_jobs,
     queue::{self, Runtime},
     retention,
 };
@@ -14,7 +15,10 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tauri::{
@@ -766,6 +770,34 @@ fn main() {
                     std::thread::sleep(Duration::from_secs(60));
                 }
             });
+            let org_shutdown = Arc::new(AtomicBool::new(false));
+            let org_preempt = Arc::new(AtomicBool::new(false));
+            app.manage(org_shutdown.clone());
+            let (org_db, org_rt, org_preempt_watch, org_shutdown_watch) = (
+                db.clone(),
+                rt.clone(),
+                org_preempt.clone(),
+                org_shutdown.clone(),
+            );
+            std::thread::spawn(move || {
+                while !org_shutdown_watch.load(Ordering::Acquire) {
+                    let busy = org_rt.active() || control_lock(&org_rt.worker).is_some();
+                    org_preempt_watch.store(busy, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            let org_shutdown_worker = org_shutdown.clone();
+            std::thread::spawn(move || {
+                project_jobs::run_org_worker_loop(
+                    org_db,
+                    Arc::new(LexicalSuggestionEngine),
+                    org_preempt,
+                    org_shutdown_worker,
+                    "lexical-only".to_string(),
+                    project_jobs::ALGO_VERSION.to_string(),
+                    Thresholds::default(),
+                );
+            });
             tauri::async_runtime::spawn(queue::process(db, rt));
             Ok(())
         })
@@ -788,6 +820,9 @@ fn main() {
     app.run(|handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             handle.state::<Arc<Runtime>>().interrupt();
+            if let Some(org_stop) = handle.try_state::<Arc<AtomicBool>>() {
+                org_stop.store(true, Ordering::Release);
+            }
             if let Some(monitor) = handle.try_state::<Arc<DeviceMonitor>>() {
                 monitor.shutdown();
             }

@@ -97,7 +97,7 @@ impl MeetingCoordinator {
         };
         let state_busy: bool = conn
             .query_row(
-                "SELECT state IN ('recording','working','deleting','archiving') FROM meetings WHERE id = ?1",
+                "SELECT state IN ('recording','queued','working','deleting','archiving') FROM meetings WHERE id = ?1",
                 [meeting_id],
                 |r| r.get(0),
             )
@@ -111,6 +111,11 @@ impl MeetingCoordinator {
     fn store_plan(&self, plan: MovePlanHandle) {
         let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
         plans.insert(plan.handle_id.clone(), plan);
+    }
+
+    fn peek_plan_meeting_ids(&self, handle_id: &str) -> Option<Vec<i64>> {
+        let plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        plans.get(handle_id).map(|p| p.items.iter().map(|i| i.meeting_id).collect())
     }
 
     fn take_plan(&self, handle_id: &str) -> Option<MovePlanHandle> {
@@ -476,22 +481,25 @@ fn compute_target_relative_path(
     bail!("Unable to find a collision-free folder name.");
 }
 
-fn load_meeting_org_state(
-    conn: &Connection,
-    meeting_id: i64,
-) -> Result<(
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<i64>,
-    String,
-    String,
-    String,
-    i64,
-    i64,
-)> {
+struct MeetingOrgState {
+    root: String,
+    folder: String,
+    started: String,
+    title: String,
+    state: String,
+    primary_project_id: Option<i64>,
+    assignment_source: String,
+    meeting_type: String,
+    audience: String,
+    layout_version: i64,
+    placement_revision: i64,
+    project_locked: i64,
+    title_locked: i64,
+    type_locked: i64,
+    audience_locked: i64,
+}
+
+fn load_meeting_org_state(conn: &Connection, meeting_id: i64) -> Result<MeetingOrgState> {
     let row = conn
         .query_row(
             "SELECT m.root, m.folder, m.started, m.title, m.state,
@@ -500,25 +508,33 @@ fn load_meeting_org_state(
                     COALESCE(mo.meeting_type, ''),
                     COALESCE(mo.audience, 'Unknown'),
                     COALESCE(mo.layout_version, 0),
-                    COALESCE(mo.placement_revision, 1)
+                    COALESCE(mo.placement_revision, 1),
+                    COALESCE(mo.project_locked, 0),
+                    COALESCE(mo.title_locked, 0),
+                    COALESCE(mo.type_locked, 0),
+                    COALESCE(mo.audience_locked, 0)
              FROM meetings m
              LEFT JOIN meeting_organization mo ON mo.meeting_id = m.id
              WHERE m.id = ?1",
             [meeting_id],
             |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
-                    r.get(10)?,
-                ))
+                Ok(MeetingOrgState {
+                    root: r.get(0)?,
+                    folder: r.get(1)?,
+                    started: r.get(2)?,
+                    title: r.get(3)?,
+                    state: r.get(4)?,
+                    primary_project_id: r.get(5)?,
+                    assignment_source: r.get(6)?,
+                    meeting_type: r.get(7)?,
+                    audience: r.get(8)?,
+                    layout_version: r.get(9)?,
+                    placement_revision: r.get(10)?,
+                    project_locked: r.get(11)?,
+                    title_locked: r.get(12)?,
+                    type_locked: r.get(13)?,
+                    audience_locked: r.get(14)?,
+                })
             },
         )
         .optional()?
@@ -537,19 +553,18 @@ pub fn preview(
     let mut planned_targets: HashSet<String> = HashSet::new();
 
     for req in requests {
-        let (
-            root,
-            old_rel,
-            started_raw,
-            cur_title,
-            state,
-            cur_pid,
-            cur_source,
-            cur_type,
-            cur_aud_raw,
-            old_layout,
-            cur_rev,
-        ) = load_meeting_org_state(&conn, req.meeting_id)?;
+        let st = load_meeting_org_state(&conn, req.meeting_id)?;
+        let root = st.root;
+        let old_rel = st.folder;
+        let started_raw = st.started;
+        let cur_title = st.title;
+        let state = st.state;
+        let cur_pid = st.primary_project_id;
+        let cur_source = st.assignment_source;
+        let cur_type = st.meeting_type;
+        let cur_aud_raw = st.audience;
+        let old_layout = st.layout_version;
+        let cur_rev = st.placement_revision;
 
         if let Some(exp) = req.expected_revision {
             ensure!(exp == cur_rev, notice("Meeting changed since preview. Refresh and try again."));
@@ -615,7 +630,7 @@ pub fn preview(
 
         let blocked_reason = if coordinator.is_playing(req.meeting_id) {
             Some("Stop playback to rename folder.".to_string())
-        } else if matches!(state.as_str(), "recording" | "working" | "deleting" | "archiving") {
+        } else if matches!(state.as_str(), "recording" | "queued" | "working" | "deleting" | "archiving") {
             Some(format!("Meeting is currently {state}."))
         } else if has_active_movement_journal(&conn, req.meeting_id)? {
             Some("Meeting has an unresolved or quarantined folder move.".to_string())
@@ -674,32 +689,31 @@ fn apply_single_item(
     let fault = coordinator.take_fault();
 
     let src_dir = db.dir(item.meeting_id)?;
-    let (
-        cur_root,
-        cur_rel,
-        _,
-        cur_title,
-        cur_state,
-        cur_pid,
-        cur_source,
-        cur_type,
-        cur_aud_raw,
-        cur_layout,
-        cur_rev,
-    ) = {
+    let st = {
         let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
         load_meeting_org_state(&conn, item.meeting_id)?
     };
+    let cur_root = st.root;
+    let cur_rel = st.folder;
+    let cur_title = st.title;
+    let cur_state = st.state;
+    let cur_pid = st.primary_project_id;
+    let cur_source = st.assignment_source;
+    let cur_type = st.meeting_type;
+    let cur_aud_raw = st.audience;
+    let cur_layout = st.layout_version;
+    let cur_rev = st.placement_revision;
 
     ensure!(
         cur_rev == item.expected_revision,
         notice("Meeting changed since preview. Refresh and try again.")
     );
     ensure!(
-        !matches!(cur_state.as_str(), "recording" | "working" | "deleting" | "archiving"),
+        !matches!(cur_state.as_str(), "recording" | "queued" | "working" | "deleting" | "archiving"),
         notice("Meeting is busy and cannot be moved right now.")
     );
 
+    let next_title_locked = i64::from(!item.title.trim().is_empty());
     let prev_meta = json!({
         "root": cur_root,
         "folder": cur_rel,
@@ -709,6 +723,10 @@ fn apply_single_item(
         "title": cur_title,
         "meetingType": cur_type,
         "audience": cur_aud_raw,
+        "projectLocked": st.project_locked,
+        "titleLocked": st.title_locked,
+        "typeLocked": st.type_locked,
+        "audienceLocked": st.audience_locked,
     });
     let next_meta = json!({
         "root": item.target_root,
@@ -719,6 +737,10 @@ fn apply_single_item(
         "title": item.title,
         "meetingType": item.meeting_type,
         "audience": item.audience.as_str(),
+        "projectLocked": 1,
+        "titleLocked": next_title_locked,
+        "typeLocked": 1,
+        "audienceLocked": 1,
     });
 
     // Metadata-only update if physical path is unchanged.
@@ -917,7 +939,7 @@ fn apply_single_item(
     let mut needs_original_removal_confirm = false;
     if item.cross_drive {
         if confirmed_original_removal {
-            let _ = fs::remove_dir_all(&src_dir);
+            remove_verified_managed_dir(&src_dir, &dst_dir, item.meeting_id)?;
         } else {
             needs_original_removal_confirm = true;
         }
@@ -934,6 +956,26 @@ fn apply_single_item(
     })
 }
 
+pub fn remove_verified_managed_dir(src_dir: &Path, dst_dir: &Path, meeting_id: i64) -> Result<()> {
+    ensure!(
+        dst_dir.try_exists()? && verify_dir_metadata_id(dst_dir, meeting_id)?,
+        notice("Cannot remove original folder until destination copy is verified.")
+    );
+    ensure_only_managed_files(src_dir)?;
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        ensure!(
+            meta.is_file() && !entry.file_type()?.is_symlink(),
+            notice("Original folder contains unexpected entries and was preserved.")
+        );
+        fs::remove_file(&path)?;
+    }
+    fs::remove_dir(src_dir)?;
+    Ok(())
+}
+
 pub fn apply(
     db: &Library,
     coordinator: &MeetingCoordinator,
@@ -943,12 +985,15 @@ pub fn apply(
     confirmed_by: &str,
     now_utc: i64,
 ) -> Result<BatchMoveResult> {
+    let all_ids = coordinator
+        .peek_plan_meeting_ids(handle_id)
+        .ok_or_else(|| notice("Move preview expired or already applied. Preview again."))?;
     let cancel = AtomicBool::new(false);
     let outcomes = batch_apply_with_progress(
         db,
         coordinator,
         handle_id,
-        &[],
+        &all_ids,
         overrides,
         confirmed_cross_drive,
         false,
@@ -981,19 +1026,36 @@ pub fn batch_apply_with_progress(
         notice("Move preview expired. Preview again before applying.")
     );
 
-    let selected_set: Option<HashSet<i64>> = if selected_ids.is_empty() {
-        None
-    } else {
-        Some(selected_ids.iter().copied().collect())
-    };
+    // Empty selection MUST process zero meetings (never silently select all).
+    if selected_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let selected_set: HashSet<i64> = selected_ids.iter().copied().collect();
     let override_map: HashMap<i64, &OrgChangeRequest> =
         overrides.iter().map(|o| (o.meeting_id, o)).collect();
 
     let items: Vec<PlannedMoveItem> = plan
         .items
         .into_iter()
-        .filter(|it| selected_set.as_ref().is_none_or(|s| s.contains(&it.meeting_id)))
+        .filter(|it| selected_set.contains(&it.meeting_id))
         .collect();
+
+    // Reject overrides that modify previewed destination fields so metadata and physical path can never diverge.
+    for item in &items {
+        if let Some(ov) = override_map.get(&item.meeting_id) {
+            let changed = ov.project_id.is_some_and(|p| p != item.project_id)
+                || ov.meeting_type.as_ref().is_some_and(|m| m != &item.meeting_type)
+                || ov.audience.is_some_and(|a| a != item.audience)
+                || ov.topic.is_some()
+                || ov.target_root.as_ref().is_some_and(|r| r != &item.target_root)
+                || ov.neutral;
+            ensure!(
+                !changed,
+                notice("Selection changed after preview. Generate a new preview before applying.")
+            );
+        }
+    }
 
     let total = items.len();
     let mut outcomes = Vec::with_capacity(total);
@@ -1018,20 +1080,6 @@ pub fn batch_apply_with_progress(
         if let Some(ov) = override_map.get(&item.meeting_id) {
             if let Some(title) = &ov.title {
                 item.title = title.clone();
-            }
-            if let Some(mt) = &ov.meeting_type {
-                item.meeting_type = mt.clone();
-            }
-            if let Some(aud) = ov.audience {
-                item.audience = aud;
-            }
-            if let Some(pid_opt) = ov.project_id {
-                item.project_id = pid_opt;
-                item.assignment_source = if pid_opt.is_some() {
-                    "manual".into()
-                } else {
-                    "unassigned".into()
-                };
             }
         }
 
@@ -1102,7 +1150,7 @@ pub fn undo(
     let old_rel = prev["folder"].as_str().unwrap_or("").to_string();
     let new_rel = next_val["folder"].as_str().unwrap_or("").to_string();
     let _next_raw = next_raw;
-    let (cur_root, cur_rel, _, _, _, _, _, _, _, _, cur_rev) = {
+    let st = {
         let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
         let latest_id: i64 = conn.query_row(
             "SELECT id FROM organization_history WHERE meeting_id = ?1 AND undone_at IS NULL ORDER BY id DESC LIMIT 1",
@@ -1115,7 +1163,14 @@ pub fn undo(
         );
         load_meeting_org_state(&conn, meeting_id)?
     };
+    let cur_root = st.root;
+    let cur_rel = st.folder;
+    let cur_rev = st.placement_revision;
 
+    ensure!(
+        !matches!(st.state.as_str(), "recording" | "queued" | "working" | "deleting" | "archiving"),
+        notice("Meeting is busy and cannot undo folder move right now.")
+    );
     ensure!(cur_rel == new_rel, notice("Meeting folder changed since this operation."));
 
     let prev_root = prev["root"].as_str().unwrap_or(&cur_root).to_string();
@@ -1125,6 +1180,10 @@ pub fn undo(
     let prev_title = prev["title"].as_str().unwrap_or("");
     let prev_type = prev["meetingType"].as_str().unwrap_or("");
     let prev_aud = prev["audience"].as_str().unwrap_or("Unknown");
+    let prev_p_lock = prev["projectLocked"].as_i64().unwrap_or(0);
+    let prev_t_lock = prev["titleLocked"].as_i64().unwrap_or(0);
+    let prev_ty_lock = prev["typeLocked"].as_i64().unwrap_or(0);
+    let prev_a_lock = prev["audienceLocked"].as_i64().unwrap_or(0);
 
     let op_id = next_op_id("undo");
     let now_iso = Utc::now().to_rfc3339();
@@ -1172,10 +1231,24 @@ pub fn undo(
         tx.execute(
             "UPDATE meeting_organization
              SET primary_project_id = ?1, assignment_source = ?2, meeting_type = ?3,
-                 audience = ?4, layout_version = ?5, placement_revision = placement_revision + 1,
-                 updated_at = ?6
-             WHERE meeting_id = ?7",
-            params![prev_pid, prev_source, prev_type, prev_aud, prev_layout, now_iso, meeting_id],
+                 audience = ?4, layout_version = ?5,
+                 project_locked = ?6, title_locked = ?7, type_locked = ?8, audience_locked = ?9,
+                 placement_revision = placement_revision + 1,
+                 updated_at = ?10
+             WHERE meeting_id = ?11",
+            params![
+                prev_pid,
+                prev_source,
+                prev_type,
+                prev_aud,
+                prev_layout,
+                prev_p_lock,
+                prev_t_lock,
+                prev_ty_lock,
+                prev_a_lock,
+                now_iso,
+                meeting_id
+            ],
         )?;
         tx.execute(
             "UPDATE organization_history SET undone_at = ?1 WHERE id = ?2",
@@ -1232,28 +1305,47 @@ pub fn reconcile_startup(db: &Library) -> Result<ReconcileReport> {
     let mut report = ReconcileReport::default();
     let now_iso = Utc::now().to_rfc3339();
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DirProbe {
+        PresentVerified,
+        Absent,
+        Ambiguous,
+    }
+
+    fn probe_dir_ownership(root: &str, rel: &str, meeting_id: i64) -> DirProbe {
+        let Ok(valid_root_path) = valid_root(&PathBuf::from(root)) else {
+            return DirProbe::Ambiguous;
+        };
+        let Some((seg1, seg2)) = rel.split_once('/') else {
+            return DirProbe::Ambiguous;
+        };
+        let path = valid_root_path.join(seg1).join(seg2);
+        match path.try_exists() {
+            Ok(false) => DirProbe::Absent,
+            Err(_) => DirProbe::Ambiguous,
+            Ok(true) => {
+                if verify_no_reparse_or_escape(&valid_root_path, &path).is_err() {
+                    return DirProbe::Ambiguous;
+                }
+                match verify_dir_metadata_id(&path, meeting_id) {
+                    Ok(true) => DirProbe::PresentVerified,
+                    _ => DirProbe::Ambiguous,
+                }
+            }
+        }
+    }
+
     for (op_id, meeting_id, root, old_rel, new_rel, prev_raw, next_raw) in rows {
         let next_meta: Value = serde_json::from_str(&next_raw).unwrap_or(json!({}));
         let target_root_str = next_meta["root"].as_str().unwrap_or(&root);
 
-        let src_dir = old_rel
-            .split_once('/')
-            .map(|(a, b)| PathBuf::from(&root).join(a).join(b));
-        let dst_dir = new_rel
-            .split_once('/')
-            .map(|(a, b)| PathBuf::from(target_root_str).join(a).join(b));
-
-        let src_ok = src_dir
-            .as_ref()
-            .is_some_and(|p| p.try_exists().unwrap_or(false) && verify_dir_metadata_id(p, meeting_id).unwrap_or(false));
-        let dst_ok = dst_dir
-            .as_ref()
-            .is_some_and(|p| p.try_exists().unwrap_or(false) && verify_dir_metadata_id(p, meeting_id).unwrap_or(false));
+        let src_probe = probe_dir_ownership(&root, &old_rel, meeting_id);
+        let dst_probe = probe_dir_ownership(target_root_str, &new_rel, meeting_id);
 
         let mut conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match (src_ok, dst_ok) {
-            (true, false) => {
+        match (src_probe, dst_probe) {
+            (DirProbe::PresentVerified, DirProbe::Absent) => {
                 tx.execute(
                     "UPDATE movement_journal SET phase = 'rolled_back', updated_at = ?1 WHERE operation_id = ?2",
                     params![now_iso, op_id],
@@ -1264,13 +1356,17 @@ pub fn reconcile_startup(db: &Library) -> Result<ReconcileReport> {
                 )?;
                 report.rolled_back += 1;
             }
-            (false, true) => {
+            (DirProbe::Absent, DirProbe::PresentVerified) => {
                 let next_pid = next_meta["projectId"].as_i64();
                 let next_source = next_meta["assignmentSource"].as_str().unwrap_or("manual");
                 let next_title = next_meta["title"].as_str().unwrap_or("");
                 let next_type = next_meta["meetingType"].as_str().unwrap_or("");
                 let next_aud = next_meta["audience"].as_str().unwrap_or("Unknown");
                 let next_layout = next_meta["layoutVersion"].as_i64().unwrap_or(1);
+                let next_p_lock = next_meta["projectLocked"].as_i64().unwrap_or(1);
+                let next_t_lock = next_meta["titleLocked"].as_i64().unwrap_or(i64::from(!next_title.trim().is_empty()));
+                let next_ty_lock = next_meta["typeLocked"].as_i64().unwrap_or(1);
+                let next_a_lock = next_meta["audienceLocked"].as_i64().unwrap_or(1);
 
                 tx.execute(
                     "UPDATE meetings SET root = ?1, folder = ?2, title = ?3 WHERE id = ?4",
@@ -1279,10 +1375,24 @@ pub fn reconcile_startup(db: &Library) -> Result<ReconcileReport> {
                 tx.execute(
                     "UPDATE meeting_organization
                      SET primary_project_id = ?1, assignment_source = ?2, meeting_type = ?3,
-                         audience = ?4, layout_version = ?5, organization_state = 'complete',
-                         placement_revision = placement_revision + 1, updated_at = ?6
-                     WHERE meeting_id = ?7",
-                    params![next_pid, next_source, next_type, next_aud, next_layout, now_iso, meeting_id],
+                         audience = ?4, layout_version = ?5,
+                         project_locked = ?6, title_locked = ?7, type_locked = ?8, audience_locked = ?9,
+                         organization_state = 'complete',
+                         placement_revision = placement_revision + 1, updated_at = ?10
+                     WHERE meeting_id = ?11",
+                    params![
+                        next_pid,
+                        next_source,
+                        next_type,
+                        next_aud,
+                        next_layout,
+                        next_p_lock,
+                        next_t_lock,
+                        next_ty_lock,
+                        next_a_lock,
+                        now_iso,
+                        meeting_id
+                    ],
                 )?;
                 tx.execute(
                     "INSERT INTO organization_history(
@@ -1322,17 +1432,17 @@ pub fn resolve_quarantine(
 ) -> Result<()> {
     let mut conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, String, String, String)> = tx
+    let row: Option<(String, String, String, String, String)> = tx
         .query_row(
-            "SELECT operation_id, root, new_relative_path, next_meta_json
+            "SELECT operation_id, root, new_relative_path, prev_meta_json, next_meta_json
              FROM movement_journal
              WHERE meeting_id = ?1 AND phase = 'quarantined'
              ORDER BY created_at DESC LIMIT 1",
             [meeting_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let (op_id, root, new_rel, next_raw) =
+    let (op_id, root, new_rel, prev_raw, next_raw) =
         row.ok_or_else(|| anyhow::anyhow!("No quarantined move found for meeting."))?;
     let now_iso = Utc::now().to_rfc3339();
 
@@ -1350,17 +1460,68 @@ pub fn resolve_quarantine(
         QuarantineResolution::FinishMove => {
             let next_meta: Value = serde_json::from_str(&next_raw).unwrap_or(json!({}));
             let target_root = next_meta["root"].as_str().unwrap_or(&root);
+            let dst_root_path = valid_root(&PathBuf::from(target_root))?;
+            let (seg1, seg2) = new_rel
+                .split_once('/')
+                .ok_or_else(|| notice("Invalid quarantined destination path."))?;
+            let dst_dir = dst_root_path.join(seg1).join(seg2);
+            ensure!(
+                dst_dir.try_exists()?,
+                notice("Quarantined destination folder does not exist.")
+            );
+            verify_no_reparse_or_escape(&dst_root_path, &dst_dir)?;
+            ensure!(
+                verify_dir_metadata_id(&dst_dir, meeting_id)?,
+                notice("Quarantined destination Metadata.json verification failed.")
+            );
+
+            let next_pid = next_meta["projectId"].as_i64();
+            let next_source = next_meta["assignmentSource"].as_str().unwrap_or("manual");
+            let next_title = next_meta["title"].as_str().unwrap_or("");
+            let next_type = next_meta["meetingType"].as_str().unwrap_or("");
+            let next_aud = next_meta["audience"].as_str().unwrap_or("Unknown");
+            let next_layout = next_meta["layoutVersion"].as_i64().unwrap_or(1);
+            let next_p_lock = next_meta["projectLocked"].as_i64().unwrap_or(1);
+            let next_t_lock = next_meta["titleLocked"].as_i64().unwrap_or(i64::from(!next_title.trim().is_empty()));
+            let next_ty_lock = next_meta["typeLocked"].as_i64().unwrap_or(1);
+            let next_a_lock = next_meta["audienceLocked"].as_i64().unwrap_or(1);
+
             tx.execute(
-                "UPDATE meetings SET root = ?1, folder = ?2 WHERE id = ?3",
-                params![target_root, new_rel, meeting_id],
+                "UPDATE meetings SET root = ?1, folder = ?2, title = ?3 WHERE id = ?4",
+                params![target_root, new_rel, next_title, meeting_id],
             )?;
             tx.execute(
                 "UPDATE movement_journal SET phase = 'committed', updated_at = ?1 WHERE operation_id = ?2",
                 params![now_iso, op_id],
             )?;
             tx.execute(
-                "UPDATE meeting_organization SET layout_version = 1, organization_state = 'complete', placement_revision = placement_revision + 1, updated_at = ?1 WHERE meeting_id = ?2",
-                params![now_iso, meeting_id],
+                "UPDATE meeting_organization
+                 SET primary_project_id = ?1, assignment_source = ?2, meeting_type = ?3,
+                     audience = ?4, layout_version = ?5,
+                     project_locked = ?6, title_locked = ?7, type_locked = ?8, audience_locked = ?9,
+                     organization_state = 'complete', placement_revision = placement_revision + 1,
+                     updated_at = ?10
+                 WHERE meeting_id = ?11",
+                params![
+                    next_pid,
+                    next_source,
+                    next_type,
+                    next_aud,
+                    next_layout,
+                    next_p_lock,
+                    next_t_lock,
+                    next_ty_lock,
+                    next_a_lock,
+                    now_iso,
+                    meeting_id
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO organization_history(
+                    batch_id, meeting_id, op_type, prev_meta_json, next_meta_json,
+                    confirmed_by, created_at, undone_at
+                 ) VALUES(?1, ?2, 'quarantine_finish', ?3, ?4, 'user', ?5, NULL)",
+                params![op_id, meeting_id, prev_raw, next_raw, now_iso],
             )?;
         }
         QuarantineResolution::ConfirmDelete => {
@@ -1409,7 +1570,7 @@ pub fn historical_preview(
     };
 
     let mut out = Vec::with_capacity(rows.len());
-    let planned_targets = HashSet::new();
+    let mut planned_targets = HashSet::new();
 
     for (id, root, folder, started_raw, title, state, cur_pid, cur_type, cur_aud, rev) in rows {
         let suggestion = suggester.suggest(db, id)?;
@@ -1462,6 +1623,11 @@ pub fn historical_preview(
             &planned_targets,
         )
         .unwrap_or_else(|_| folder.clone());
+        planned_targets.insert(format!(
+            "{}::{}",
+            root_path.to_string_lossy().to_lowercase(),
+            proposed_folder.to_lowercase()
+        ));
 
         let busy_journal = {
             let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
@@ -1469,7 +1635,7 @@ pub fn historical_preview(
         };
         let skip_reason = if coordinator.is_playing(id) {
             Some("Playing audio".to_string())
-        } else if matches!(state.as_str(), "recording" | "working" | "deleting" | "archiving") {
+        } else if matches!(state.as_str(), "recording" | "queued" | "working" | "deleting" | "archiving") {
             Some(format!("Meeting is {state}"))
         } else if busy_journal {
             Some("Quarantined or active move".to_string())

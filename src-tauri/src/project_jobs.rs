@@ -3,14 +3,13 @@ use crate::classification::{
 };
 use crate::library::Library;
 use crate::naming::{classify_meeting_type, extract_topic, resolve_audience};
-use crate::project_schema::Audience;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -241,19 +240,124 @@ pub fn renew_org_job_lease(
     Ok(updated == 1)
 }
 
+pub const MAX_ORG_JOB_ATTEMPTS: i64 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobStepOutcome {
     Idle,
     Preempted,
     Completed,
     DiscardedStale,
+    LostLease,
     FailedRetryable,
+    FailedTerminal,
+}
+
+pub fn fail_org_job(
+    db: &Library,
+    job_id: i64,
+    expected_lease: &str,
+    attempts: i64,
+    safe_error: &str,
+    now_utc: i64,
+) -> Result<JobStepOutcome> {
+    let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
+    if attempts >= MAX_ORG_JOB_ATTEMPTS {
+        let updated = conn.execute(
+            "UPDATE organization_jobs
+             SET status = 'failed', lease_until = '', safe_error = ?1
+             WHERE id = ?2 AND status = 'running' AND lease_until = ?3",
+            params![safe_error, job_id, expected_lease],
+        )?;
+        return Ok(if updated == 1 {
+            JobStepOutcome::FailedTerminal
+        } else {
+            JobStepOutcome::LostLease
+        });
+    }
+    let backoff_secs = if attempts <= 1 { 30 } else { 120 };
+    let next_attempt_at = format_utc_secs(now_utc + backoff_secs);
+    let updated = conn.execute(
+        "UPDATE organization_jobs
+         SET status = 'pending', lease_until = '', next_attempt_at = ?1, safe_error = ?2
+         WHERE id = ?3 AND status = 'running' AND lease_until = ?4",
+        params![next_attempt_at, safe_error, job_id, expected_lease],
+    )?;
+    Ok(if updated == 1 {
+        JobStepOutcome::FailedRetryable
+    } else {
+        JobStepOutcome::LostLease
+    })
+}
+
+struct LeaseHeartbeatGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LeaseHeartbeatGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn start_lease_heartbeat(
+    db: Arc<Library>,
+    job_id: i64,
+    lease_holder: Arc<Mutex<String>>,
+) -> LeaseHeartbeatGuard {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let interval_ms = (ORG_JOB_LEASE_SECS.max(3) as u64 * 1000) / 3;
+        let mut elapsed = 0u64;
+        while !stop_flag.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(100));
+            elapsed += 100;
+            if elapsed >= interval_ms {
+                elapsed = 0;
+                let old_lease = lease_holder.lock().map(|g| g.clone()).unwrap_or_default();
+                if old_lease.is_empty() {
+                    break;
+                }
+                let new_lease = format_utc_secs(Utc::now().timestamp() + ORG_JOB_LEASE_SECS);
+                match renew_org_job_lease(&db, job_id, &old_lease, &new_lease) {
+                    Ok(true) => {
+                        if let Ok(mut g) = lease_holder.lock() {
+                            *g = new_lease;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+    });
+    LeaseHeartbeatGuard {
+        stop,
+        handle: Some(handle),
+    }
 }
 
 pub fn run_one_org_job(
     db: &Library,
     provider: &dyn SuggestionProvider,
-    settings: &Value,
+    _settings_hint: &Value,
+    model_key: &str,
+    algo_ver: &str,
+    thresholds: &Thresholds,
+    preempt: &AtomicBool,
+    now_utc: i64,
+) -> Result<JobStepOutcome> {
+    run_one_org_job_with_heartbeat(db, None, provider, model_key, algo_ver, thresholds, preempt, now_utc)
+}
+
+fn run_one_org_job_with_heartbeat(
+    db: &Library,
+    db_arc: Option<Arc<Library>>,
+    provider: &dyn SuggestionProvider,
     model_key: &str,
     algo_ver: &str,
     thresholds: &Thresholds,
@@ -266,6 +370,8 @@ pub fn run_one_org_job(
     let Some(job) = claim_next_org_job(db, now_utc, ORG_JOB_LEASE_SECS)? else {
         return Ok(JobStepOutcome::Idle);
     };
+    let lease_holder = Arc::new(Mutex::new(job.lease_until.clone()));
+    let _heartbeat = db_arc.map(|arc| start_lease_heartbeat(arc, job.id, lease_holder.clone()));
 
     // Load inputs under brief DB lock, then drop lock during NLP compute.
     let (title, lines, version_id, projects) = {
@@ -284,11 +390,17 @@ pub fn run_one_org_job(
             )
             .optional()?;
         let Some((vid, content)) = ver_row else {
-            conn.execute(
-                "UPDATE organization_jobs SET status = 'done', lease_until = '' WHERE id = ?1",
-                [job.id],
+            let active_lease = lease_holder.lock().map(|g| g.clone()).unwrap_or_default();
+            let updated = conn.execute(
+                "UPDATE organization_jobs SET status = 'stale', lease_until = ''
+                 WHERE id = ?1 AND status = 'running' AND lease_until = ?2",
+                params![job.id, active_lease],
             )?;
-            return Ok(JobStepOutcome::DiscardedStale);
+            return Ok(if updated == 1 {
+                JobStepOutcome::DiscardedStale
+            } else {
+                JobStepOutcome::LostLease
+            });
         };
         let lines: Value = serde_json::from_str(&content).unwrap_or(json!([]));
         let summaries = crate::projects::list_projects(&conn, false)?;
@@ -297,10 +409,13 @@ pub fn run_one_org_job(
     };
 
     if preempt.load(Ordering::Acquire) {
+        let active_lease = lease_holder.lock().map(|g| g.clone()).unwrap_or_default();
         let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
         conn.execute(
-            "UPDATE organization_jobs SET status = 'pending', attempts = MAX(0, attempts - 1), lease_until = '' WHERE id = ?1",
-            [job.id],
+            "UPDATE organization_jobs
+             SET status = 'pending', attempts = MAX(0, attempts - 1), lease_until = ''
+             WHERE id = ?1 AND status = 'running' AND lease_until = ?2",
+            params![job.id, active_lease],
         )?;
         return Ok(JobStepOutcome::Preempted);
     }
@@ -343,15 +458,20 @@ pub fn run_one_org_job(
     };
 
     if preempt.load(Ordering::Acquire) {
+        let active_lease = lease_holder.lock().map(|g| g.clone()).unwrap_or_default();
         let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
         conn.execute(
-            "UPDATE organization_jobs SET status = 'pending', attempts = MAX(0, attempts - 1), lease_until = '' WHERE id = ?1",
-            [job.id],
+            "UPDATE organization_jobs
+             SET status = 'pending', attempts = MAX(0, attempts - 1), lease_until = ''
+             WHERE id = ?1 AND status = 'running' AND lease_until = ?2",
+            params![job.id, active_lease],
         )?;
         return Ok(JobStepOutcome::Preempted);
     }
 
-    // Re-check 11-part input_key atomically inside commit transaction!
+    // Re-read fresh settings and re-check 11-part input_key + lease ownership atomically inside commit transaction!
+    let fresh_settings = db.settings();
+    let active_lease = lease_holder.lock().map(|g| g.clone()).unwrap_or_default();
     let now_iso = Utc::now().to_rfc3339();
     let outcome_str = match decision.outcome {
         ClassificationOutcome::Unassigned => "unassigned",
@@ -368,12 +488,28 @@ pub fn run_one_org_job(
 
     let mut conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let current_key = compute_meeting_input_key(&tx, job.meeting_id, settings, model_key, algo_ver)?;
+
+    // Ownership check: ensure our lease is still active before writing anything.
+    let owned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM organization_jobs WHERE id = ?1 AND status = 'running' AND lease_until = ?2)",
+        params![job.id, active_lease],
+        |r| r.get(0),
+    )?;
+    if !owned {
+        return Ok(JobStepOutcome::LostLease);
+    }
+
+    let current_key =
+        compute_meeting_input_key(&tx, job.meeting_id, &fresh_settings, model_key, algo_ver)?;
     if current_key.as_deref() != Some(job.input_key.as_str()) {
         tx.execute(
-            "UPDATE organization_jobs SET status = 'stale', lease_until = '' WHERE id = ?1",
-            [job.id],
+            "UPDATE organization_jobs SET status = 'stale', lease_until = ''
+             WHERE id = ?1 AND status = 'running' AND lease_until = ?2",
+            params![job.id, active_lease],
         )?;
+        if let Some(new_key) = current_key {
+            enqueue_org_job_tx(&tx, job.meeting_id, &job.kind, &new_key, &now_iso)?;
+        }
         tx.commit()?;
         return Ok(JobStepOutcome::DiscardedStale);
     }
@@ -405,23 +541,30 @@ pub fn run_one_org_job(
         ],
     )?;
 
-    // Update ONLY unlocked fields in meeting_organization!
+    // Preserve provisional suggestions in classification_results; only mutate primary_project_id/assignment_source on AutoAssigned!
     let (p_lock, ty_lock, a_lock): (i64, i64, i64) = tx.query_row(
         "SELECT project_locked, type_locked, audience_locked
          FROM meeting_organization WHERE meeting_id = ?1",
         [job.meeting_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    if p_lock == 0 {
-        tx.execute(
-            "UPDATE meeting_organization
-             SET primary_project_id = ?1,
-                 assignment_source = CASE WHEN ?1 IS NULL THEN 'unassigned' ELSE 'suggested' END,
-                 organization_state = ?2,
-                 updated_at = ?3
-             WHERE meeting_id = ?4",
-            params![decision.selected_project_id, next_org_state, now_iso, job.meeting_id],
-        )?;
+    if p_lock == 0 && decision.outcome == ClassificationOutcome::AutoAssigned {
+        if let Some(pid) = decision.selected_project_id {
+            tx.execute(
+                "UPDATE meeting_organization
+                 SET primary_project_id = ?1,
+                     assignment_source = 'auto',
+                     organization_state = ?2,
+                     updated_at = ?3
+                 WHERE meeting_id = ?4",
+                params![pid, next_org_state, now_iso, job.meeting_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE meeting_organization SET organization_state = ?1, updated_at = ?2 WHERE meeting_id = ?3",
+                params![next_org_state, now_iso, job.meeting_id],
+            )?;
+        }
     } else {
         tx.execute(
             "UPDATE meeting_organization SET organization_state = ?1, updated_at = ?2 WHERE meeting_id = ?3",
@@ -441,10 +584,14 @@ pub fn run_one_org_job(
         )?;
     }
 
-    tx.execute(
-        "UPDATE organization_jobs SET status = 'done', lease_until = '' WHERE id = ?1",
-        [job.id],
+    let finished = tx.execute(
+        "UPDATE organization_jobs SET status = 'done', lease_until = ''
+         WHERE id = ?1 AND status = 'running' AND lease_until = ?2",
+        params![job.id, active_lease],
     )?;
+    if finished != 1 {
+        return Ok(JobStepOutcome::LostLease);
+    }
     tx.commit()?;
     db.bump();
     Ok(JobStepOutcome::Completed)
@@ -464,12 +611,11 @@ pub fn run_org_worker_loop(
             std::thread::sleep(Duration::from_millis(150));
             continue;
         }
-        let settings = db.settings();
         let now = Utc::now().timestamp();
-        match run_one_org_job(
+        match run_one_org_job_with_heartbeat(
             &db,
+            Some(db.clone()),
             provider.as_ref(),
-            &settings,
             &model_key,
             &algo_ver,
             &thresholds,
@@ -486,6 +632,7 @@ pub fn run_org_worker_loop(
 mod tests {
     use super::*;
     use crate::classification::LexicalSuggestionEngine;
+    use crate::project_schema::Audience;
     use crate::projects::{ProjectInput, ProjectTermInput, StartOrgIntent, TermKind};
 
     fn seed_project(lib: &Library, name: &str, prefix: &str) -> i64 {

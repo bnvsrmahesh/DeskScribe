@@ -2201,15 +2201,18 @@ dependencies = [
 name = "meeting-assistant"
 version = "0.3.1"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "chrono",
  "fs2",
+ "regex",
  "reqwest 0.12.28",
  "rfd",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "strsim",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
@@ -2217,6 +2220,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tempfile",
  "tokio",
+ "unicode-segmentation",
  "wasapi",
  "whisper-rs",
  "windows",

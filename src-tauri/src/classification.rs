@@ -120,6 +120,16 @@ impl SuggestionProvider for LexicalSuggestionEngine {
     }
 }
 
+fn estimate_token_units(word: &str) -> usize {
+    // Conservative subword estimate: ASCII words ~1 token per <=6 chars; non-ASCII / Indic scripts ~1 token per 2-3 chars.
+    let char_count = word.chars().count();
+    if word.is_ascii() {
+        (char_count.max(1) + 5) / 6
+    } else {
+        (char_count.max(1) + 1) / 2
+    }
+}
+
 pub fn clean_and_chunk_segments(
     lines: &[Value],
     max_tokens: usize,
@@ -128,7 +138,8 @@ pub fn clean_and_chunk_segments(
     let cap = max_tokens.max(1);
     let ov = overlap.min(cap.saturating_sub(1));
 
-    let mut cleaned: Vec<(usize, String, Vec<String>)> = Vec::new();
+    // Flatten into (segment_index, word, token_units) so even a single very long segment is cleanly split <= cap.
+    let mut flat_words: Vec<(usize, String, usize)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
         let raw = line
             .get("text")
@@ -138,32 +149,34 @@ pub fn clean_and_chunk_segments(
         if raw.is_empty() || is_exact_non_speech_annotation(raw) {
             continue;
         }
-        let tokens: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
-        if !tokens.is_empty() {
-            cleaned.push((idx, raw.to_string(), tokens));
+        for word in raw.split_whitespace() {
+            let units = estimate_token_units(word).min(cap);
+            flat_words.push((idx, word.to_string(), units));
         }
     }
 
-    if cleaned.is_empty() {
+    if flat_words.is_empty() {
         return Vec::new();
     }
 
     let mut chunks = Vec::new();
     let mut i = 0usize;
-    while i < cleaned.len() {
+    while i < flat_words.len() {
         let mut texts = Vec::new();
         let mut seg_indices = Vec::new();
         let mut token_count = 0usize;
         let start_i = i;
 
-        while i < cleaned.len() {
-            let seg_len = cleaned[i].2.len();
-            if token_count > 0 && token_count + seg_len > cap {
+        while i < flat_words.len() {
+            let w_units = flat_words[i].2;
+            if token_count > 0 && token_count + w_units > cap {
                 break;
             }
-            seg_indices.push(cleaned[i].0);
-            texts.push(cleaned[i].1.clone());
-            token_count += seg_len;
+            if seg_indices.last().copied() != Some(flat_words[i].0) {
+                seg_indices.push(flat_words[i].0);
+            }
+            texts.push(flat_words[i].1.clone());
+            token_count += w_units;
             i += 1;
             if token_count >= cap {
                 break;
@@ -177,7 +190,7 @@ pub fn clean_and_chunk_segments(
             token_count,
         });
 
-        if i >= cleaned.len() {
+        if i >= flat_words.len() {
             break;
         }
 
@@ -186,7 +199,7 @@ pub fn clean_and_chunk_segments(
             let mut next_i = i;
             while next_i > start_i + 1 && back_tokens < ov {
                 next_i -= 1;
-                back_tokens += cleaned[next_i].2.len();
+                back_tokens += flat_words[next_i].2;
             }
             if next_i > start_i && next_i < i {
                 i = next_i;
@@ -197,14 +210,49 @@ pub fn clean_and_chunk_segments(
     chunks
 }
 
-fn is_word_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_unicode_word_char(c: char) -> bool {
+    if c.is_alphanumeric() || c == '_' {
+        return true;
+    }
+    // Combining marks and Indic matras/viramas/anusvara/visarga/nukta are part of words, never boundaries.
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0C00..=0x0C04
+            | 0x0C3E..=0x0C56
+            | 0x0C62..=0x0C63
+            | 0x0981..=0x0983
+            | 0x09BC..=0x09CD
+            | 0x0A01..=0x0A03
+            | 0x0A3C..=0x0A4D
+            | 0x0B82..=0x0BCD
+            | 0x0C80..=0x0CD6
+            | 0x0D00..=0x0D4D
+            | 0x200C..=0x200D
+    )
 }
 
 fn is_word_boundary_match(haystack: &str, start: usize, end: usize) -> bool {
-    let bytes = haystack.as_bytes();
-    let left_ok = start == 0 || !is_word_char(bytes[start - 1]);
-    let right_ok = end >= bytes.len() || !is_word_char(bytes[end]);
+    let left_ok = if start == 0 {
+        true
+    } else {
+        haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_unicode_word_char(c))
+    };
+    let right_ok = if end >= haystack.len() {
+        true
+    } else {
+        haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_unicode_word_char(c))
+    };
     left_ok && right_ok
 }
 

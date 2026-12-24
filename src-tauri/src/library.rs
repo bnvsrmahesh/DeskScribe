@@ -727,7 +727,9 @@ impl Library {
             params![trimmed, id],
         )?;
         tx.execute(
-            "UPDATE meeting_organization SET title_locked=?, updated_at=? WHERE meeting_id=?",
+            "UPDATE meeting_organization
+             SET title_locked=?, placement_revision = placement_revision + 1, updated_at=?
+             WHERE meeting_id=?",
             params![locked, chrono::Utc::now().to_rfc3339(), id],
         )?;
         tx.commit()?;
@@ -777,7 +779,25 @@ impl Library {
     }
     pub fn claim(&self) -> Result<Option<i64>> {
         use rusqlite::OptionalExtension;
-        let claimed = self.connection()?.query_row("UPDATE meetings SET state='working' WHERE id=(SELECT id FROM meetings WHERE state='queued' ORDER BY id LIMIT 1) RETURNING id",[],|r|r.get(0)).optional()?;
+        let claimed = self
+            .connection()?
+            .query_row(
+                "UPDATE meetings SET state='working'
+                 WHERE id=(
+                     SELECT id FROM meetings
+                     WHERE state='queued'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM movement_journal mj
+                           WHERE mj.meeting_id = meetings.id
+                             AND mj.phase IN ('prepared','moved','quarantined')
+                       )
+                     ORDER BY id LIMIT 1
+                 )
+                 RETURNING id",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
         if claimed.is_some() {
             self.bump();
         }
@@ -883,6 +903,10 @@ impl Library {
         tx.execute(
             "UPDATE meetings SET state=CASE WHEN state='archived' THEN 'archived' ELSE 'ready' END,progress=100,has_text=1,has_speech=? WHERE id=?",
             params![has_speech, id],
+        )?;
+        tx.execute(
+            "UPDATE meeting_organization SET placement_revision = placement_revision + 1, updated_at = ? WHERE meeting_id = ?",
+            params![chrono::Utc::now().to_rfc3339(), id],
         )?;
         if has_speech == 1 {
             let settings = self.settings();
