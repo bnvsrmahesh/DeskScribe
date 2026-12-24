@@ -284,6 +284,7 @@ impl Library {
             }
             tx.commit()?;
         }
+        crate::project_schema::migrate(&mut db)?;
         Ok(Self {
             home,
             db: Mutex::new(db),

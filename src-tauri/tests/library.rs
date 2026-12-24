@@ -853,3 +853,375 @@ fn empty_retranscription_never_replaces_usable_current_transcript() {
     db.publish(silence_id, &json!([]), false).unwrap();
     assert_eq!(db.segments(silence_id, false).unwrap(), json!([]));
 }
+
+#[test]
+fn project_schema_migrates_v031_library_idempotently_and_preserves_all_legacy_data() {
+    use meeting_assistant::project_schema::CURRENT_SCHEMA_VERSION;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db_dir = temp.path().join("Database");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let db_path = db_dir.join("library.sqlite");
+    let root = temp.path().join("Recordings").to_string_lossy().into_owned();
+    let transcript_speech = json!([{"ms": 0, "speaker": "Me", "text": "Kickoff roadmap review"}]);
+    let transcript_silence = json!([{"ms": 0, "speaker": "Me", "text": "[Silence]"}]);
+
+    // 1. Build a populated v0.3.1 SQLite DB (with all v0.3.1 tables and triggers).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             PRAGMA foreign_keys=ON;
+             CREATE TABLE meetings(id INTEGER PRIMARY KEY AUTOINCREMENT, root TEXT NOT NULL, folder TEXT NOT NULL, started TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', duration INTEGER DEFAULT 0, state TEXT DEFAULT 'recording', progress INTEGER DEFAULT 0, warning TEXT DEFAULT '', options TEXT NOT NULL DEFAULT '{}', has_text INTEGER NOT NULL DEFAULT 0, has_speech INTEGER NOT NULL DEFAULT 0, UNIQUE(root,folder));
+             CREATE TABLE versions(id INTEGER PRIMARY KEY, meeting INTEGER REFERENCES meetings(id) ON DELETE CASCADE, content TEXT NOT NULL, edited INTEGER NOT NULL);
+             CREATE TABLE job_failures(meeting INTEGER PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE, reason TEXT NOT NULL);
+             CREATE TABLE job_chunks(meeting INTEGER REFERENCES meetings(id) ON DELETE CASCADE, done INTEGER NOT NULL, digest BLOB NOT NULL, content TEXT NOT NULL, PRIMARY KEY(meeting,done));
+             CREATE TRIGGER clear_job_chunks AFTER UPDATE OF state ON meetings WHEN NEW.state IN ('ready','archiving','archived','deleting') BEGIN DELETE FROM job_chunks WHERE meeting=NEW.id; END;
+             CREATE TRIGGER clear_job_error AFTER UPDATE OF state ON meetings WHEN NEW.state!='failed' BEGIN DELETE FROM job_failures WHERE meeting=NEW.id; END;
+             CREATE VIRTUAL TABLE searchable USING fts5(body);",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO meetings(id,root,folder,started,title,duration,state,progress,options,has_text,has_speech)
+             VALUES(1,?,'2026-02-01/09-00-00','2026-02-01T09:00:00+00:00','Alpha Planning',60000,'ready',100,'{\"disableVocab\":true}',1,1)",
+            [&root],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO versions(id,meeting,content,edited) VALUES(10,1,?,0)",
+            [transcript_speech.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO searchable(rowid,body) VALUES(1,'Kickoff roadmap review')",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO meetings(id,root,folder,started,title,duration,state,progress,options,has_text,has_speech)
+             VALUES(2,?,'2026-02-01/10-00-00','2026-02-01T10:00:00+00:00','',30000,'working',50,'{}',0,0)",
+            [&root],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO job_chunks(meeting,done,digest,content) VALUES(2,64000,X'010203','chunk-body')",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO meetings(id,root,folder,started,title,duration,state,progress,options,has_text,has_speech)
+             VALUES(3,?,'2026-02-01/11-00-00','2026-02-01T11:00:00+00:00','   ',15000,'failed',25,'{}',1,0)",
+            [&root],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO versions(id,meeting,content,edited) VALUES(11,3,?,0)",
+            [transcript_silence.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO job_failures(meeting,reason) VALUES(3,'Simulated decode error')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 2. First open migrates v0.3.1 -> v0.4.0 project schema.
+    let lib = Library::open(temp.path().into()).unwrap();
+    let initial_rows: Vec<(i64, Option<i64>, String, i64, i64, String, i64, i64, String)> = {
+        let conn = lib.db.lock().unwrap();
+        let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        let jm: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+        assert_eq!(fk, 1);
+        assert_eq!(jm.to_lowercase(), "wal");
+        assert_eq!(sync, 2);
+
+        let sv: String = conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key='project_schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sv, CURRENT_SCHEMA_VERSION.to_string());
+
+        let triggers: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(triggers, vec!["clear_job_chunks", "clear_job_error"]);
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT meeting_id, primary_project_id, assignment_source, project_locked, title_locked, organization_state, layout_version, placement_revision, updated_at
+                 FROM meeting_organization ORDER BY meeting_id",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+
+    assert_eq!(initial_rows.len(), 3);
+    assert_eq!(
+        (
+            initial_rows[0].0,
+            initial_rows[0].1,
+            initial_rows[0].2.as_str(),
+            initial_rows[0].3,
+            initial_rows[0].4,
+            initial_rows[0].5.as_str(),
+            initial_rows[0].6,
+            initial_rows[0].7,
+        ),
+        (1, None, "unassigned", 0, 1, "complete", 0, 1)
+    );
+    assert_eq!(initial_rows[1].4, 0);
+    assert_eq!(initial_rows[1].6, 0);
+    assert_eq!(initial_rows[1].5, "complete");
+    assert_eq!(initial_rows[2].4, 0);
+    assert_eq!(initial_rows[2].6, 0);
+    assert_eq!(initial_rows[2].5, "complete");
+
+    // Verify all legacy data remains intact.
+    assert_eq!(lib.segments(1, false).unwrap(), transcript_speech);
+    assert_eq!(lib.segments(3, false).unwrap(), transcript_silence);
+    let listed = lib.list("").unwrap();
+    let by_id = |id: i64| listed.iter().find(|r| r["id"] == id).unwrap().clone();
+    assert_eq!(by_id(1)["hasSpeech"], true);
+    assert_eq!(by_id(1)["disableVocab"], true);
+    assert_eq!(by_id(2)["processedMs"], 1000);
+    assert_eq!(by_id(3)["failure"], "Simulated decode error");
+    assert_eq!(by_id(3)["hasSpeech"], false);
+    assert_eq!(lib.list("roadmap").unwrap().len(), 1);
+    drop(lib);
+
+    // 3. Second open via a separate observer connection verifies PRAGMA data_version is unchanged
+    //    and total_changes() on the reopened connection is 0.
+    let observer = rusqlite::Connection::open(&db_path).unwrap();
+    let dv_before: i64 = observer
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap();
+
+    let lib2 = Library::open(temp.path().into()).unwrap();
+    {
+        let conn2 = lib2.db.lock().unwrap();
+        assert_eq!(
+            conn2.total_changes(),
+            0,
+            "second Library::open must execute zero row mutations"
+        );
+        let second_rows: Vec<(i64, Option<i64>, String, i64, i64, String, i64, i64, String)> = conn2
+            .prepare(
+                "SELECT meeting_id, primary_project_id, assignment_source, project_locked, title_locked, organization_state, layout_version, placement_revision, updated_at
+                 FROM meeting_organization ORDER BY meeting_id",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(second_rows, initial_rows);
+    }
+    let dv_after: i64 = observer
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        dv_after, dv_before,
+        "second Library::open must not commit any write transaction"
+    );
+}
+
+#[test]
+fn project_schema_rejects_unfiled_in_validator_and_sqlite_check() {
+    use meeting_assistant::project_schema::validate_project_name;
+
+    for reserved in ["Unfiled", "unfiled", "  UNFILED  ", "Ｕｎｆｉｌｅｄ"] {
+        assert!(
+            validate_project_name(reserved).is_err(),
+            "validate_project_name must reject {reserved:?}"
+        );
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let lib = Library::open(temp.path().into()).unwrap();
+    let conn = lib.db.lock().unwrap();
+    for bad in ["Unfiled", "unfiled", "  UNFILED  "] {
+        let err = conn
+            .execute(
+                "INSERT INTO projects(name,normalized_name,folder_key,created_at,updated_at) VALUES(?1,?2,?3,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                rusqlite::params![bad, bad, format!("fk-{bad}")],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("CHECK constraint failed"),
+            "expected CHECK constraint failure for {bad:?}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn project_schema_enforces_restrict_on_projects_and_cascade_on_meetings() {
+    let temp = tempfile::tempdir().unwrap();
+    let lib = Library::open(temp.path().into()).unwrap();
+    let id = lib.reserve(chrono::Local::now().fixed_offset()).unwrap();
+    lib.publish(
+        id,
+        &json!([{"ms": 0, "speaker": "Me", "text": "Constraint test"}]),
+        false,
+    )
+    .unwrap();
+
+    let conn = lib.db.lock().unwrap();
+    let version_id: i64 = conn
+        .query_row("SELECT id FROM versions WHERE meeting=?", [id], |r| r.get(0))
+        .unwrap();
+
+    conn.execute(
+        "INSERT INTO projects(id,name,normalized_name,folder_key,created_at,updated_at)
+         VALUES(100,'Alpha','alpha','alpha','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+
+    // Reference project from meeting_organization, meeting_project_links, and confirmed_examples.
+    conn.execute(
+        "INSERT INTO meeting_organization(meeting_id,primary_project_id,assignment_source,updated_at)
+         VALUES(?,100,'manual','2026-01-01T00:00:00Z')",
+        [id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO meeting_project_links(meeting_id,project_id,confirmed_at) VALUES(?,100,'2026-01-01T00:00:00Z')",
+        [id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO confirmed_examples(meeting_id,project_id,transcript_version_id,confirmed_at) VALUES(?,100,?,'2026-01-01T00:00:00Z')",
+        rusqlite::params![id, version_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO classification_results(meeting_id,transcript_version_id,input_key,algorithm_version,model_key,candidates_json,outcome,created_at)
+         VALUES(?,?,'in-1','v1','m1','[]','needs_review','2026-01-01T00:00:00Z')",
+        rusqlite::params![id, version_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO organization_jobs(meeting_id,kind,input_key,next_attempt_at)
+         VALUES(?,'classify','in-1','2026-01-01T00:00:00Z')",
+        [id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO organization_history(batch_id,meeting_id,op_type,prev_meta_json,next_meta_json,confirmed_by,created_at)
+         VALUES('b1',?,'assign','{}','{}','user','2026-01-01T00:00:00Z')",
+        [id],
+    )
+    .unwrap();
+
+    let err = conn.execute("DELETE FROM projects WHERE id=100", []).unwrap_err();
+    assert!(
+        err.to_string().contains("FOREIGN KEY constraint failed"),
+        "expected ON DELETE RESTRICT error, got: {err}"
+    );
+
+    // Deleting the meeting cascades all meeting-scoped records.
+    conn.execute("DELETE FROM meetings WHERE id=?", [id]).unwrap();
+    for table in [
+        "meeting_organization",
+        "meeting_project_links",
+        "confirmed_examples",
+        "classification_results",
+        "organization_jobs",
+        "organization_history",
+    ] {
+        let count: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE meeting_id=?"),
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "expected {table} to cascade delete for meeting {id}");
+    }
+
+    // Once meeting references are gone, deleting the project succeeds.
+    assert_eq!(conn.execute("DELETE FROM projects WHERE id=100", []).unwrap(), 1);
+}
+
+#[test]
+fn project_schema_movement_journal_allows_multiple_terminal_rows_but_one_active_row() {
+    let temp = tempfile::tempdir().unwrap();
+    let lib = Library::open(temp.path().into()).unwrap();
+    let conn = lib.db.lock().unwrap();
+
+    let insert = |op_id: &str, phase: &str| {
+        conn.execute(
+            "INSERT INTO movement_journal(operation_id,meeting_id,expected_revision,root,old_relative_path,new_relative_path,prev_meta_json,next_meta_json,phase,created_at,updated_at)
+             VALUES(?,42,1,'root','a','b','{}','{}',?,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            rusqlite::params![op_id, phase],
+        )
+    };
+
+    insert("op-committed-1", "committed").unwrap();
+    insert("op-committed-2", "committed").unwrap();
+    insert("op-rolled-back-1", "rolled_back").unwrap();
+    insert("op-rolled-back-2", "rolled_back").unwrap();
+
+    insert("op-active-prepared", "prepared").unwrap();
+    for conflicting in ["prepared", "moved", "quarantined"] {
+        let err = insert(&format!("op-conflict-{conflicting}"), conflicting).unwrap_err();
+        assert!(
+            err.to_string().contains("UNIQUE constraint failed"),
+            "expected idx_movement_active failure for {conflicting}, got: {err}"
+        );
+    }
+
+    conn.execute(
+        "UPDATE movement_journal SET phase='moved' WHERE operation_id='op-active-prepared'",
+        [],
+    )
+    .unwrap();
+    assert!(insert("op-conflict-after-moved", "quarantined").is_err());
+
+    conn.execute(
+        "UPDATE movement_journal SET phase='committed' WHERE operation_id='op-active-prepared'",
+        [],
+    )
+    .unwrap();
+    insert("op-active-quarantined", "quarantined").unwrap();
+}
