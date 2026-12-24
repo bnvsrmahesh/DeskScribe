@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "MeetingAssistant",
+        "title": "DeskScribe",
         "width": 1130,
         "height": 790,
         "minWidth": 700,

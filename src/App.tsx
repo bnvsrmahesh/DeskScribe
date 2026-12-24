@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAudioDevices, type Device } from "./hooks/useAudioDevices";
+import { ProjectsView } from "./projects/ProjectsView";
+import { NeedsReviewView } from "./projects/NeedsReviewView";
+import { EmbeddingModelsSection } from "./projects/EmbeddingModelsSection";
 import {
   House,
   History,
@@ -14,6 +17,8 @@ import {
   Mic,
   Monitor,
   FolderOpen,
+  FolderKanban,
+  Inbox,
   Pause,
   Play,
   Square,
@@ -151,6 +156,11 @@ const defaults = {
   startup: false,
   retention: 0,
   autoDelete: false,
+  organizationEnabled: true,
+  semanticEnabled: true,
+  autoFileEnabled: false,
+  embeddingModel: "multilingual-e5-small",
+  folderOrganization: "by_project",
   shortcuts: [
     "Ctrl+Alt+R",
     "Ctrl+Alt+P",
@@ -252,9 +262,13 @@ function detectCorrection(before: Line[], after: Line[]): Correction | null {
   return null;
 }
 const AUDIO = 6;
+const PROJECTS = 7;
+const REVIEW = 8;
 const nav = [
   [0, House, "Home"],
   [1, History, "History"],
+  [PROJECTS, FolderKanban, "Projects"],
+  [REVIEW, Inbox, "Needs Review"],
   [AUDIO, FileAudio, "Audio files"],
   [2, ListMusic, "Queue"],
   [3, Download, "Models"],
@@ -1094,7 +1108,7 @@ export default function App() {
       <aside>
         <div className="brand">
           <AudioLines />
-          MeetingAssistant
+          DeskScribe
         </div>
         <nav>
           {nav.map(([i, Icon, label]) => (
@@ -1140,6 +1154,8 @@ export default function App() {
                     "Preferences for this PC",
                     meeting?.started.slice(0, 10),
                     "Manage local audio without deleting transcripts",
+                    "Organize recordings and transcripts by project",
+                    "Review pending project suggestions and recent moves",
                   ][page]}
             </p>
           </div>
@@ -1198,7 +1214,7 @@ export default function App() {
                   {test
                     ? "Testing levels only. No audio is saved."
                     : active
-                      ? "Closing this window keeps your session in the system tray. Reopen MeetingAssistant to stop and save."
+                      ? "Closing this window keeps your session in the system tray. Reopen DeskScribe to stop and save."
                       : reminder}
                 </p>
               </div>
@@ -2205,7 +2221,41 @@ export default function App() {
               Leave a field empty to disable it. Changes save when you leave the
               field.
             </p>
+            <EmbeddingModelsSection
+              call={call as <T = unknown>(action: string, args?: Record<string, unknown>) => Promise<T>}
+              semanticEnabled={cfg.semanticEnabled !== false}
+              autoFileEnabled={cfg.autoFileEnabled === true}
+              selectedModel={cfg.embeddingModel || "multilingual-e5-small"}
+              onChangeSetting={(patch) => void run(() => save(patch))}
+              onNotice={(msg) => fail(msg)}
+            />
           </>
+        )}
+        {page === PROJECTS && (
+          <ProjectsView
+            call={call as <T = unknown>(action: string, args?: Record<string, unknown>) => Promise<T>}
+            onSelectMeeting={(mid) => {
+              const found = (data?.items || []).find((x) => x.id === mid);
+              if (found) {
+                select(found);
+                go(5);
+              }
+            }}
+            onNotice={(msg) => fail(msg)}
+          />
+        )}
+        {page === REVIEW && (
+          <NeedsReviewView
+            call={call as <T = unknown>(action: string, args?: Record<string, unknown>) => Promise<T>}
+            onSelectMeeting={(mid) => {
+              const found = (data?.items || []).find((x) => x.id === mid);
+              if (found) {
+                select(found);
+                go(5);
+              }
+            }}
+            onNotice={(msg) => fail(msg)}
+          />
         )}
         {page === 5 && meeting && (
           <>
