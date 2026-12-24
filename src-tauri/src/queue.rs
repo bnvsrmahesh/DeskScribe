@@ -556,7 +556,7 @@ fn run_chunks_with_vad_state(
         .job_options(id)
         .ok()
         .is_some_and(|o| o["disableVocab"] == true);
-    let custom_vocab: Vec<String> = if vocab_enabled && !disable_vocab {
+    let mut custom_vocab: Vec<String> = if vocab_enabled && !disable_vocab {
         cfg["vocabulary"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
@@ -564,6 +564,24 @@ fn run_chunks_with_vad_state(
     } else {
         Vec::new()
     };
+    if !disable_vocab {
+        if let Ok(conn) = db.db.lock() {
+            let explicit_pid: Option<i64> = conn
+                .query_row(
+                    "SELECT primary_project_id FROM meeting_organization
+                     WHERE meeting_id = ?1 AND assignment_source = 'manual' AND project_locked = 1
+                       AND primary_project_id IS NOT NULL",
+                    [id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(pid) = explicit_pid {
+                if let Ok(project_hints) = crate::projects::whisper_hints_for_project(&conn, pid) {
+                    custom_vocab.extend(project_hints);
+                }
+            }
+        }
+    }
     let corrections: Vec<String> = if remember_corrections && !disable_vocab {
         cfg["corrections"]
             .as_array()
