@@ -293,6 +293,129 @@ mod tests {
         assert_eq!(storage_warning(800_000_000), Some(false));
         assert_eq!(storage_warning(255_999_999), Some(true));
     }
+    #[test]
+    fn disconnect_zeroes_meter_keeps_healthy_track_and_clears_warning_on_recovery() {
+        use std::sync::atomic::AtomicU8;
+        // 0 = healthy, 1 = drop mic + emit Health(0, false), 2 = emit duplicate Health(0, false) after stray sample,
+        // 3 = recover mic, 4 = drop mic, 5 = emit Gap while disconnected, 6 = recover mic (gap notice preserved).
+        static PHASE: AtomicU8 = AtomicU8::new(0);
+        PHASE.store(0, SeqCst);
+
+        fn controlled(
+            ch: usize,
+            _id: String,
+            tx: mpsc::SyncSender<Event>,
+            stop: Arc<Stop>,
+            _start: u64,
+            offset: u64,
+        ) {
+            if tx.send(Event::Health(ch, true)).is_err() {
+                return;
+            }
+            let mut n = 0u64;
+            let mut sent_drop = false;
+            let mut sent_dup_drop = false;
+            let mut sent_recover = false;
+            let mut sent_gap = false;
+            let mut sent_gap_drop = false;
+            let mut sent_gap_recover = false;
+            while !stop.stopped() {
+                let phase = PHASE.load(SeqCst);
+                if ch == 0 {
+                    if phase == 1 && !sent_drop {
+                        sent_drop = true;
+                        let _ = tx.send(Event::Health(0, false));
+                    } else if phase == 2 && !sent_dup_drop {
+                        sent_dup_drop = true;
+                        let _ = tx.send(Event::Samples(0, offset + n * 160, vec![0.5; 160], 16000));
+                        let _ = tx.send(Event::Health(0, false));
+                    } else if phase == 3 && !sent_recover {
+                        sent_recover = true;
+                        let _ = tx.send(Event::Health(0, true));
+                    } else if phase == 4 && !sent_gap_drop {
+                        sent_gap_drop = true;
+                        let _ = tx.send(Event::Health(0, false));
+                    } else if phase == 5 && !sent_gap {
+                        sent_gap = true;
+                        let _ = tx.send(Event::Gap(0, offset + n * 160, Discontinuity::Missing(320)));
+                    } else if phase == 6 && !sent_gap_recover {
+                        sent_gap_recover = true;
+                        let _ = tx.send(Event::Health(0, true));
+                    }
+                    if matches!(phase, 0 | 3 | 6) {
+                        if tx
+                            .send(Event::Samples(0, offset + n * 160, vec![0.25; 160], 16000))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                } else if tx
+                    .send(Event::Samples(1, offset + n * 160, vec![-0.25; 160], 16000))
+                    .is_err()
+                {
+                    break;
+                }
+                n += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Library::open(temp.path().into()).unwrap());
+        let id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+        let mut recorder = Recorder::default();
+        recorder
+            .launch(db.clone(), Some(id), ["mic-a".into(), "spk-b".into()], controlled)
+            .unwrap();
+        let wait_for = |pred: fn(&Status) -> bool, label: &str| {
+            let begin = Instant::now();
+            while !pred(&recorder.snapshot()) {
+                assert!(begin.elapsed() < Duration::from_secs(4), "timed out waiting for {label}: {:?}", recorder.snapshot().warning);
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(|s| s.mode == "recording" && s.live == [true, true] && s.levels[0] > 0. && s.levels[1] > 0., "initial live levels");
+
+        PHASE.store(1, SeqCst);
+        wait_for(|s| s.live == [false, true], "mic disconnect");
+        let after_drop = recorder.snapshot();
+        assert_eq!(after_drop.levels[0], 0.0);
+        assert!(after_drop.live[1]);
+        assert!(after_drop.warning.contains("disconnected"), "warning was: {}", after_drop.warning);
+
+        // Second Health(0, false) after a stray sample must still zero levels[0].
+        PHASE.store(2, SeqCst);
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(recorder.snapshot().levels[0], 0.0);
+        assert_eq!(recorder.snapshot().live, [false, true]);
+
+        // Recovery clears the stale disconnect warning when both active sources are live.
+        PHASE.store(3, SeqCst);
+        wait_for(|s| s.live == [true, true] && s.warning.is_empty(), "disconnect warning cleared on recovery");
+        wait_for(|s| s.levels[0] > 0.0 && s.levels[1] > 0.0, "both meters active after recovery");
+
+        // Distinct packet-loss gap warning must NOT be cleared by a subsequent Health(0, true).
+        PHASE.store(4, SeqCst);
+        wait_for(|s| s.live == [false, true] && s.warning.contains("disconnected"), "second disconnect");
+        PHASE.store(5, SeqCst);
+        wait_for(|s| s.warning.contains("ms gap"), "packet-loss gap warning");
+        PHASE.store(6, SeqCst);
+        wait_for(|s| s.live == [true, true], "second recovery");
+        assert!(recorder.snapshot().warning.contains("ms gap"));
+
+        recorder.control(Command::Stop).unwrap();
+        wait(&recorder.status, "");
+        let row = &db.list("").unwrap()[0];
+        assert_eq!(row["state"], "queued");
+        assert!(row["warning"].as_str().unwrap().contains("Microphone disconnected"));
+        let wav = std::fs::read(db.dir(id).unwrap().join("Audio.wav")).unwrap();
+        assert!(
+            wav[44..]
+                .chunks_exact(4)
+                .any(|frame| frame[..2] == [0, 0] && frame[2..] != [0, 0])
+        );
+    }
 }
 use std::{
     fs::OpenOptions,
@@ -510,6 +633,7 @@ fn run(
         });
         let mut pending: [Option<Replacement>; 2] = [None, None];
         let mut disconnected = [None; 2];
+        let mut disconnect_warning: [Option<String>; 2] = [None, None];
         let mut last = [Instant::now(); 2];
         let mut warning = false;
         let pause = loop {
@@ -568,14 +692,18 @@ fn run(
                         }
                         Event::Health(ch, ok) => {
                             s.live[ch] = ok;
-                            if !ok && disconnected[ch].is_none() {
-                                disconnected[ch] = Some(target);
+                            if !ok {
                                 s.levels[ch] = 0.;
-                                s.warning = format!(
-                                    "{} disconnected at {} ms. Retrying the same device.",
-                                    SOURCE[ch], s.ms
-                                );
-                                warning = true
+                                if disconnected[ch].is_none() {
+                                    disconnected[ch] = Some(target);
+                                    let msg = format!(
+                                        "{} disconnected at {} ms. Retrying the same device.",
+                                        SOURCE[ch], s.ms
+                                    );
+                                    s.warning = msg.clone();
+                                    disconnect_warning[ch] = Some(msg);
+                                    warning = true
+                                }
                             }
                         }
                         Event::Gap(ch, stamp, gap) => {
@@ -605,8 +733,24 @@ fn run(
                                 s.sources[channel] = Some(ids[channel].clone());
                                 s.live[channel] = true;
                                 s.levels[channel] = 0.;
+                                if let Some(at) = disconnected[channel].take() {
+                                    gaps.push(format!(
+                                        "{} disconnected at {} ms · {} ms gap",
+                                        SOURCE[channel],
+                                        at / 16,
+                                        target.saturating_sub(at).div_ceil(16)
+                                    ));
+                                }
+                                disconnect_warning[channel] = None;
                                 if s.warning.starts_with(SOURCE[channel]) {
                                     s.warning.clear();
+                                }
+                                if s.warning.is_empty()
+                                    && let Some(other_msg) = (0..2)
+                                        .filter(|&other| requested[other] && !s.live[other])
+                                        .find_map(|other| disconnect_warning[other].clone())
+                                {
+                                    s.warning = other_msg;
                                 }
                             }
                             Err(mpsc::TryRecvError::Empty)
@@ -691,9 +835,17 @@ fn run(
                         at / 16,
                         target.saturating_sub(at).div_ceil(16)
                     );
-                    gaps.push(msg.clone());
-                    if s.live[ch] {
-                        s.warning = format!("{msg}. Reconnected.");
+                    gaps.push(msg);
+                    let was_disconnect_msg = disconnect_warning[ch].take();
+                    if s.live[ch] && was_disconnect_msg.as_deref() == Some(s.warning.as_str()) {
+                        if ready(requested, s.live) {
+                            s.warning.clear();
+                        } else if let Some(other_msg) = (0..2)
+                            .filter(|&other| requested[other] && !s.live[other])
+                            .find_map(|other| disconnect_warning[other].clone())
+                        {
+                            s.warning = other_msg;
+                        }
                     }
                 }
             }

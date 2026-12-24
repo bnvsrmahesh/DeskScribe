@@ -78,9 +78,11 @@ pub fn switch_target(args: &Value, devices: &Value) -> Result<(usize, String)> {
         args["confirmed"] == true
             && channel < 2
             && !device.is_empty()
-            && devices[channel]
-                .as_array()
-                .is_some_and(|list| list.iter().any(|d| d["id"] == device)),
+            && devices[channel].as_array().is_some_and(|list| {
+                list.iter().any(|d| {
+                    d["id"] == device && d.get("available").is_none_or(|v| v == true)
+                })
+            }),
         notice("Device unavailable. Refresh devices and confirm the new source.")
     );
     Ok((channel, device.into()))

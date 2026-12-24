@@ -1,4 +1,4 @@
-use crate::device_monitor::DeviceEndpoint;
+use crate::device_monitor::{DeviceEndpoint, DeviceSnapshot};
 use crate::timeline::Clock;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -55,6 +55,297 @@ mod tests {
         ));
         assert!(producer.join().unwrap());
     }
+    fn ep(id: &str, name: &str, available: bool, default: bool) -> DeviceEndpoint {
+        DeviceEndpoint {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            available,
+            default,
+        }
+    }
+    #[test]
+    fn missing_pinned_device_preserves_saved_id_never_falls_back_to_default() {
+        let dev = [
+            vec![
+                ep("mic-default", "Built-in Mic", true, true),
+                ep("mic-usb", "USB Mic", true, false),
+                ep("mic-off", "Disabled Mic", false, false),
+            ],
+            vec![ep("spk-default", "Speakers", true, true)],
+        ];
+        let missing = resolve_detailed(&dev, &json!({"mic": "mic-gone", "output": ""}));
+        assert_eq!(
+            missing[0],
+            ResolvedSource {
+                saved_id: "mic-gone".into(),
+                effective_id: "".into(),
+                available: false,
+                is_default: false,
+            }
+        );
+        assert_eq!(
+            missing[1],
+            ResolvedSource {
+                saved_id: "".into(),
+                effective_id: "spk-default".into(),
+                available: true,
+                is_default: true,
+            }
+        );
+        let serialized = serde_json::to_value(&missing[0]).unwrap();
+        assert_eq!(
+            serialized,
+            json!({
+                "savedId": "mic-gone",
+                "effectiveId": "",
+                "available": false,
+                "isDefault": false
+            })
+        );
+
+        let unavailable = resolve_detailed(&dev, &json!({"mic": "mic-off", "output": "spk-gone"}));
+        assert_eq!(
+            unavailable[0],
+            ResolvedSource {
+                saved_id: "mic-off".into(),
+                effective_id: "".into(),
+                available: false,
+                is_default: false,
+            }
+        );
+        assert_eq!(
+            unavailable[1],
+            ResolvedSource {
+                saved_id: "spk-gone".into(),
+                effective_id: "".into(),
+                available: false,
+                is_default: false,
+            }
+        );
+
+        let no_default = [
+            vec![ep("mic-nondef", "USB Mic", true, false)],
+            vec![ep("spk-off", "Speakers", false, true)],
+        ];
+        let resolved_default = resolve_detailed(&no_default, &json!({"mic": "", "output": ""}));
+        assert_eq!(
+            resolved_default[0],
+            ResolvedSource {
+                saved_id: "".into(),
+                effective_id: "".into(),
+                available: false,
+                is_default: true,
+            }
+        );
+        assert_eq!(
+            resolved_default[1],
+            ResolvedSource {
+                saved_id: "".into(),
+                effective_id: "".into(),
+                available: false,
+                is_default: true,
+            }
+        );
+
+        let pinned_ok = resolve_detailed(&dev, &json!({"mic": "mic-usb", "output": ""}));
+        assert_eq!(
+            pinned_ok[0],
+            ResolvedSource {
+                saved_id: "mic-usb".into(),
+                effective_id: "mic-usb".into(),
+                available: true,
+                is_default: false,
+            }
+        );
+    }
+    #[test]
+    fn inject_missing_endpoints_keeps_unavailable_pinned_and_active_sources() {
+        let snapshot = crate::device_monitor::DeviceSnapshot {
+            revision: 7,
+            inputs: vec![ep("mic-default", "Built-in Mic", true, true)],
+            outputs: vec![ep("spk-default", "Speakers", true, true)],
+            stale: false,
+        };
+        let injected = inject_missing_endpoints(
+            &snapshot,
+            ["mic-saved-missing", "spk-saved-missing"],
+            ["mic-active-missing", "spk-saved-missing"],
+        );
+        assert_eq!(injected.revision, 7);
+        assert!(!injected.stale);
+        assert_eq!(snapshot.inputs.len(), 1);
+        assert_eq!(snapshot.outputs.len(), 1);
+        assert_eq!(injected.inputs.len(), 3);
+        assert_eq!(
+            injected.inputs[1],
+            ep("mic-saved-missing", "Saved device (Unavailable)", false, false)
+        );
+        assert_eq!(
+            injected.inputs[2],
+            ep("mic-active-missing", "Saved device (Unavailable)", false, false)
+        );
+        assert_eq!(injected.outputs.len(), 2);
+        assert_eq!(
+            injected.outputs[1],
+            ep("spk-saved-missing", "Saved device (Unavailable)", false, false)
+        );
+
+        let with_empty = inject_missing_endpoints(&snapshot, ["", ""], ["mic-default", ""]);
+        assert_eq!(with_empty.inputs.len(), 1);
+        assert_eq!(with_empty.outputs.len(), 1);
+    }
+    #[test]
+    fn check_resolved_sources_rejects_unavailable_pinned_and_stale_pairs() {
+        let ok_mic = ResolvedSource {
+            saved_id: "mic-1".into(),
+            effective_id: "mic-1".into(),
+            available: true,
+            is_default: false,
+        };
+        let other_mic = ResolvedSource {
+            saved_id: "mic-2".into(),
+            effective_id: "mic-2".into(),
+            available: true,
+            is_default: false,
+        };
+        let missing_mic = ResolvedSource {
+            saved_id: "mic-1".into(),
+            effective_id: "".into(),
+            available: false,
+            is_default: false,
+        };
+        let missing_default_mic = ResolvedSource {
+            saved_id: "".into(),
+            effective_id: "".into(),
+            available: false,
+            is_default: true,
+        };
+        let ok_spk = ResolvedSource {
+            saved_id: "".into(),
+            effective_id: "spk-1".into(),
+            available: true,
+            is_default: true,
+        };
+
+        assert!(check_resolved_sources(&[ok_mic.clone(), ok_spk.clone()], &[ok_mic.clone(), ok_spk.clone()], false).is_ok());
+
+        let stale_err = check_resolved_sources(
+            &[ok_mic.clone(), ok_spk.clone()],
+            &[other_mic, ok_spk.clone()],
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            crate::policy::public_message(&stale_err, "fallback"),
+            "Device changed. Check sources and refresh devices before starting."
+        );
+
+        let pinned_err = check_resolved_sources(
+            &[missing_mic.clone(), ok_spk.clone()],
+            &[missing_mic.clone(), ok_spk.clone()],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            crate::policy::public_message(&pinned_err, "fallback"),
+            "Selected device is unavailable. Choose another device or switch to Default before starting."
+        );
+
+        let unplugged_after_render = check_resolved_sources(
+            &[ok_mic, ok_spk.clone()],
+            &[missing_mic, ok_spk.clone()],
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            crate::policy::public_message(&unplugged_after_render, "fallback"),
+            "Selected device is unavailable. Choose another device or switch to Default before starting."
+        );
+
+        assert!(
+            check_resolved_sources(
+                &[missing_default_mic.clone(), ok_spk.clone()],
+                &[missing_default_mic.clone(), ok_spk.clone()],
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            check_resolved_sources(
+                &[missing_default_mic.clone(), ok_spk.clone()],
+                &[missing_default_mic.clone(), ok_spk],
+                true,
+            )
+            .is_ok()
+        );
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedSource {
+    pub saved_id: String,
+    pub effective_id: String,
+    pub available: bool,
+    pub is_default: bool,
+}
+
+pub fn resolve_detailed(dev: &[Vec<DeviceEndpoint>; 2], settings: &Value) -> [ResolvedSource; 2] {
+    std::array::from_fn(|i| {
+        let saved = settings[["mic", "output"][i]].as_str().unwrap_or("");
+        if saved.is_empty() {
+            match dev[i].iter().find(|d| d.default && d.available) {
+                Some(d) => ResolvedSource {
+                    saved_id: String::new(),
+                    effective_id: d.id.clone(),
+                    available: true,
+                    is_default: true,
+                },
+                None => ResolvedSource {
+                    saved_id: String::new(),
+                    effective_id: String::new(),
+                    available: false,
+                    is_default: true,
+                },
+            }
+        } else {
+            match dev[i].iter().find(|d| d.id == saved && d.available) {
+                Some(d) => ResolvedSource {
+                    saved_id: saved.to_owned(),
+                    effective_id: d.id.clone(),
+                    available: true,
+                    is_default: false,
+                },
+                None => ResolvedSource {
+                    saved_id: saved.to_owned(),
+                    effective_id: String::new(),
+                    available: false,
+                    is_default: false,
+                },
+            }
+        }
+    })
+}
+
+pub fn inject_missing_endpoints(
+    snapshot: &DeviceSnapshot,
+    saved: [&str; 2],
+    active: [&str; 2],
+) -> DeviceSnapshot {
+    let mut out = snapshot.clone();
+    for (ch, list) in [&mut out.inputs, &mut out.outputs].into_iter().enumerate() {
+        for id in [saved[ch], active[ch]] {
+            if !id.is_empty() && !list.iter().any(|d| d.id == id) {
+                list.push(DeviceEndpoint {
+                    id: id.to_owned(),
+                    name: "Saved device (Unavailable)".to_owned(),
+                    available: false,
+                    default: false,
+                });
+            }
+        }
+    }
+    out
 }
 
 pub fn check_sources(shown: &Sources, actual: &Sources, single: bool) -> Result<()> {
@@ -62,12 +353,46 @@ pub fn check_sources(shown: &Sources, actual: &Sources, single: bool) -> Result<
         shown == actual,
         crate::policy::notice("Device changed. Check sources and refresh devices before starting.")
     );
-    let count = actual.iter().filter(|v| !v.is_empty()).count();
+    let count = actual.iter().filter(|v| !v.trim().is_empty()).count();
     ensure!(
         count == 2 || (single && count == 1),
         crate::policy::notice("Select two devices or confirm one available source.")
     );
     Ok(())
+}
+
+pub fn check_resolved_sources(
+    shown: &[ResolvedSource; 2],
+    actual: &[ResolvedSource; 2],
+    single: bool,
+) -> Result<()> {
+    ensure!(
+        !actual
+            .iter()
+            .any(|s| !s.saved_id.is_empty() && (!s.available || s.effective_id.is_empty())),
+        crate::policy::notice(
+            "Selected device is unavailable. Choose another device or switch to Default before starting."
+        )
+    );
+    ensure!(
+        shown == actual,
+        crate::policy::notice("Device changed. Check sources and refresh devices before starting.")
+    );
+    let shown_ids: Sources = std::array::from_fn(|i| {
+        if shown[i].available {
+            shown[i].effective_id.clone()
+        } else {
+            String::new()
+        }
+    });
+    let actual_ids: Sources = std::array::from_fn(|i| {
+        if actual[i].available {
+            actual[i].effective_id.clone()
+        } else {
+            String::new()
+        }
+    });
+    check_sources(&shown_ids, &actual_ids, single)
 }
 pub fn enumerate_pair() -> Result<(Vec<DeviceEndpoint>, Vec<DeviceEndpoint>)> {
     let hr = initialize_mta();
@@ -122,7 +447,10 @@ pub fn resolve(dev: &Value, settings: &Value) -> Sources {
             .as_array()
             .and_then(|devices| {
                 devices.iter().find(|d| {
-                    if selected.is_empty() {
+                    let available = d.get("available").is_none_or(|v| v == true);
+                    if !available {
+                        false
+                    } else if selected.is_empty() {
                         d["default"] == true
                     } else {
                         d["id"] == selected
