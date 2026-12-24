@@ -2,7 +2,9 @@
 use anyhow::{Result, ensure};
 use meeting_assistant::{
     audio::Command,
-    control_lock, devices,
+    control_lock,
+    device_monitor::{self, DeviceMonitor},
+    devices,
     library::{Library, atomic, render, valid_root},
     models, policy,
     queue::{self, Runtime},
@@ -28,6 +30,7 @@ use windows::Win32::{
     UI::Shell::{DefSubclassProc, SetWindowSubclass},
 };
 static RT: OnceLock<Arc<Runtime>> = OnceLock::new();
+static MONITOR: OnceLock<Arc<DeviceMonitor>> = OnceLock::new();
 
 unsafe extern "system" fn power(
     hwnd: HWND,
@@ -53,14 +56,28 @@ unsafe extern "system" fn power(
             }
         }
     }
+    if msg == 0x218 && matches!(w.0, 0x07 | 0x12) {
+        if let Some(monitor) = MONITOR.get() {
+            monitor.reconcile();
+        }
+    }
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
 fn show(app: &AppHandle) {
+    if let Some(monitor) = app.try_state::<Arc<DeviceMonitor>>() {
+        monitor.reconcile();
+    }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+}
+fn scan_devices() -> Result<[Vec<device_monitor::DeviceEndpoint>; 2]> {
+    let (inputs, outputs) = std::thread::spawn(devices::enumerate_pair)
+        .join()
+        .map_err(|_| anyhow::anyhow!("Enumeration failed"))??;
+    Ok([inputs, outputs])
 }
 fn session_icon(paused: bool) -> tauri::image::Image<'static> {
     let mut rgba = Vec::with_capacity(32 * 32 * 4);
@@ -299,7 +316,31 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             }));
         }
         "settings" => return Ok(cfg),
-        "devices" => return devices::devices(),
+        "devices" => {
+            if let Some(monitor) = app.try_state::<Arc<DeviceMonitor>>() {
+                monitor.reconcile();
+            }
+            return devices::devices();
+        }
+        "device_snapshot" => {
+            let monitor = app.state::<Arc<DeviceMonitor>>();
+            if args["reconcile"] == true {
+                monitor.reconcile();
+            }
+            let snap = monitor.snapshot();
+            let saved = [
+                cfg["mic"].as_str().unwrap_or(""),
+                cfg["output"].as_str().unwrap_or(""),
+            ];
+            let rec_sources = control_lock(&rt.recorder).snapshot().sources;
+            let active_ids = [
+                rec_sources[0].as_deref().unwrap_or(""),
+                rec_sources[1].as_deref().unwrap_or(""),
+            ];
+            return Ok(serde_json::to_value(devices::inject_missing_endpoints(
+                &snap, saved, active_ids,
+            ))?);
+        }
         "retention_preview" => {
             return Ok(Value::Array(retention::preview(
                 &db,
@@ -390,8 +431,21 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             let mut record = control_lock(&rt.recorder);
             ensure!(policy::can_start(&record.snapshot().mode));
             let shown: devices::Sources = serde_json::from_value(args["ids"].clone())?;
-            let actual = devices::resolve(&devices::devices()?, &cfg);
-            devices::check_sources(&shown, &actual, args["single"] == true)?;
+            let pair = scan_devices()?;
+            let detailed = devices::resolve_detailed(&pair, &cfg);
+            let actual: devices::Sources =
+                std::array::from_fn(|i| detailed[i].effective_id.clone());
+            let shown_detailed: [devices::ResolvedSource; 2] = std::array::from_fn(|i| {
+                let saved_id = cfg[["mic", "output"][i]].as_str().unwrap_or("").to_owned();
+                let is_default = saved_id.is_empty();
+                devices::ResolvedSource {
+                    saved_id,
+                    available: !shown[i].is_empty(),
+                    effective_id: shown[i].clone(),
+                    is_default,
+                }
+            });
+            devices::check_resolved_sources(&shown_detailed, &detailed, args["single"] == true)?;
             ensure!(args["confirmed"] == true);
             if cfg["background"] != true {
                 rt.interrupt();
@@ -526,6 +580,9 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             ensure!(!rt.active());
             rt.interrupt();
             queue::release_warm_worker(&rt);
+            if let Some(monitor) = app.try_state::<Arc<DeviceMonitor>>() {
+                monitor.shutdown();
+            }
             app.exit(0);
         }
         _ => anyhow::bail!("Unsupported action"),
@@ -593,6 +650,15 @@ fn main() {
             let _ = RT.set(rt.clone());
             app.manage(db.clone());
             app.manage(rt.clone());
+            let monitor_app = app.handle().clone();
+            let monitor = Arc::new(device_monitor::DeviceMonitor::start(
+                Arc::new(device_monitor::WasapiBackend),
+                Arc::new(move |snap| {
+                    let _ = monitor_app.emit("devices-changed", snap);
+                }),
+            ));
+            let _ = MONITOR.set(monitor.clone());
+            app.manage(monitor);
             let win = app
                 .get_webview_window("main")
                 .ok_or("Main window unavailable")?;
@@ -722,6 +788,9 @@ fn main() {
     app.run(|handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             handle.state::<Arc<Runtime>>().interrupt();
+            if let Some(monitor) = handle.try_state::<Arc<DeviceMonitor>>() {
+                monitor.shutdown();
+            }
         }
     });
 }

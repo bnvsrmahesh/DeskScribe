@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { useAudioDevices, type Device } from "./hooks/useAudioDevices";
 import {
   House,
   History,
@@ -63,7 +64,6 @@ type Line = {
   uncertain?: boolean;
   parts?: LinePart[];
 };
-type Device = { id: string; name: string; default: boolean };
 type Correction = { heard: string; preferred: string };
 type Model = {
   id: string;
@@ -329,8 +329,12 @@ const reminder =
 export default function App() {
   const [page, go] = useState(0),
     [cfg, setCfg] = useState(defaults),
+    [cfgLoaded, setCfgLoaded] = useState(false),
     [data, setData] = useState<Snapshot>(),
-    [dev, setDev] = useState<Device[][]>([[], []]),
+    [dismissedDefaults, setDismissedDefaults] = useState<string[]>([]),
+    [movedDefaults, setMovedDefaults] = useState<[Device | null, Device | null]>(
+      [null, null],
+    ),
     [q, query] = useState(""),
     [find, setFind] = useState(""),
     [error, fail] = useState(""),
@@ -357,7 +361,13 @@ export default function App() {
     hasSnapshot = useRef(false),
     selection = useRef<HTMLDivElement>(null),
     actions = useRef<(i: number) => void>(() => {}),
+    prevDefaultsRef = useRef<[string | null, string | null]>([null, null]),
     dialogRef = useRef<HTMLDialogElement>(null);
+  const {
+    devices: dev,
+    stale: devicesStale,
+    refresh,
+  } = useAudioDevices(call, (err) => fail(String(err)));
   const status = data?.status,
     mode = status?.mode || "",
     recording = mode === "recording",
@@ -369,10 +379,12 @@ export default function App() {
     installed = models.some((m) => m.id === cfg.model && m.installed);
   const ids = dev.map(
     (list, i) =>
-      list.find((x) =>
-        (i ? cfg.output : cfg.mic)
-          ? x.id === (i ? cfg.output : cfg.mic)
-          : x.default,
+      list.find(
+        (x) =>
+          x.available !== false &&
+          ((i ? cfg.output : cfg.mic)
+            ? x.id === (i ? cfg.output : cfg.mic)
+            : x.default),
       )?.id || "",
   );
   const run = async (fn: () => unknown) => {
@@ -383,9 +395,6 @@ export default function App() {
     } catch (e) {
       fail(String(e));
     }
-  };
-  const refresh = async () => {
-    setDev(await call<Device[][]>("devices"));
   };
   const save = async (
     changes: Partial<typeof defaults>,
@@ -451,7 +460,7 @@ export default function App() {
           (await call<Partial<typeof defaults>>("settings")) || {},
         ),
       );
-      await refresh();
+      setCfgLoaded(true);
     });
     const stop = listen<number>("shortcut", (e) => actions.current(e.payload)),
       background = listen("recording-background", () => {
@@ -562,7 +571,11 @@ export default function App() {
             " Closing the window keeps recording in the system tray. Reopen the app to stop and save.") +
         " " +
         dev
-          .map((l, i) => l.find((d) => d.id === ids[i])?.name || "Unavailable")
+          .map(
+            (l, i) =>
+              l.find((d) => d.id === ids[i] && d.available !== false)?.name ||
+              "Unavailable",
+          )
           .join(" · "),
       accept: testing ? "Test devices" : "Start recording",
       run: begin,
@@ -776,12 +789,139 @@ export default function App() {
     </section>
   );
   const inSession = recording || paused;
+  const defaultInput =
+    dev[0].find((d) => d.default && d.available !== false) ?? null;
+  const defaultOutput =
+    dev[1].find((d) => d.default && d.available !== false) ?? null;
+  const defaultInputId = defaultInput?.id ?? null;
+  const defaultOutputId = defaultOutput?.id ?? null;
+  const source0 = status?.sources?.[0] ?? "";
+  const source1 = status?.sources?.[1] ?? "";
+  useEffect(() => {
+    if (!inSession) {
+      prevDefaultsRef.current = [null, null];
+      setDismissedDefaults((cur) => (cur.length ? [] : cur));
+      setMovedDefaults((cur) => (cur[0] || cur[1] ? [null, null] : cur));
+      return;
+    }
+    const defaultsByChannel: [Device | null, Device | null] = [
+      defaultInput,
+      defaultOutput,
+    ];
+    const activeByChannel = [source0, source1];
+    const savedByChannel = [cfg.mic, cfg.output];
+    const prev = prevDefaultsRef.current;
+    setMovedDefaults((cur) => {
+      const next: [Device | null, Device | null] = [null, null];
+      for (let i = 0; i < 2; i++) {
+        const current = defaultsByChannel[i];
+        const currentId = current?.id ?? null;
+        const activeSource = activeByChannel[i];
+        const savedPref = savedByChannel[i];
+        if (prev[i] === null && currentId !== null) {
+          prev[i] = currentId;
+          if (
+            cfgLoaded &&
+            !savedPref &&
+            activeSource &&
+            current &&
+            current.id !== activeSource
+          ) {
+            next[i] = current;
+          }
+        } else if (currentId !== prev[i]) {
+          prev[i] = currentId;
+          if (current && activeSource && current.id !== activeSource) {
+            next[i] = current;
+          }
+        } else if (
+          current &&
+          activeSource &&
+          current.id !== activeSource &&
+          (cur[i]?.id === current.id || (cfgLoaded && !savedPref))
+        ) {
+          next[i] = current;
+        }
+      }
+      return cur[0]?.id === next[0]?.id &&
+        cur[0]?.name === next[0]?.name &&
+        cur[1]?.id === next[1]?.id &&
+        cur[1]?.name === next[1]?.name
+        ? cur
+        : next;
+    });
+  }, [
+    inSession,
+    defaultInputId,
+    defaultOutputId,
+    source0,
+    source1,
+    cfg.mic,
+    cfg.output,
+    cfgLoaded,
+  ]);
+  const defaultNotices = inSession
+    ? ([0, 1] as const)
+        .map((channel) => {
+          const target = movedDefaults[channel];
+          const activeSource = channel ? source1 : source0;
+          if (
+            !target ||
+            !activeSource ||
+            target.id === activeSource ||
+            dismissedDefaults.includes(`${channel}:${target.id}`)
+          ) {
+            return null;
+          }
+          return { channel, device: target };
+        })
+        .filter((x): x is { channel: 0 | 1; device: Device } => x !== null)
+    : [];
+  const audioNotices = () => (
+    <>
+      {devicesStale && (
+        <div role="status" className="note">
+          Refreshing audio device list…
+        </div>
+      )}
+      {defaultNotices.map(({ channel, device }) => (
+        <div role="status" className="note" key={`${channel}:${device.id}`}>
+          <span className="grow">
+            {channel ? "Default computer audio" : "Default microphone"} is now{" "}
+            <strong>{device.name}</strong>. Your recording is still using its
+            current source.
+          </span>
+          <div className="flex gap-2 flex-wrap">
+            <button
+              className="primary"
+              onClick={() => chooseDevice(channel, device.id)}
+            >
+              Switch audio
+            </button>
+            <button
+              onClick={() =>
+                setDismissedDefaults((cur) =>
+                  cur.includes(`${channel}:${device.id}`)
+                    ? cur
+                    : [...cur, `${channel}:${device.id}`],
+                )
+              }
+            >
+              Keep current
+            </button>
+          </div>
+        </div>
+      ))}
+    </>
+  );
   function chooseDevice(channel: number, id: string) {
     if (!inSession) {
       void run(() => save({ [channel ? "output" : "mic"]: id }));
       return;
     }
-    const device = dev[channel].find((d) => d.id === id);
+    const device = dev[channel].find(
+      (d) => d.id === id && d.available !== false,
+    );
     if (!device || id === status?.sources?.[channel]) return;
     dialog({
       title: channel ? "Switch computer audio?" : "Switch microphone?",
@@ -799,6 +939,13 @@ export default function App() {
       : i
         ? cfg.output
         : cfg.mic;
+    const defaultEndpoint = list.find(
+      (d) => d.default && d.available !== false,
+    );
+    const level =
+      !active || (active && !paused && status?.live?.[i] === false)
+        ? 0
+        : (status?.levels[i] ?? 0);
     return (
       <div className="device" key={i}>
         <div className="flex items-center gap-3">
@@ -818,7 +965,7 @@ export default function App() {
                 )
               ) : (
                 <option value="">
-                  Default · {list.find((d) => d.default)?.name || "Unavailable"}
+                  Default · {defaultEndpoint?.name || "Unavailable"}
                 </option>
               )}
               {selected && !list.some((d) => d.id === selected) && (
@@ -827,7 +974,7 @@ export default function App() {
                 </option>
               )}
               {list.map((d) => (
-                <option key={d.id} value={d.id}>
+                <option key={d.id} value={d.id} disabled={d.available === false}>
                   {d.name}
                 </option>
               ))}
@@ -835,13 +982,21 @@ export default function App() {
           </label>
         </div>
         <div className="meter">
-          <div style={{ width: (status?.levels[i] ?? 0) * 100 + "%" }} />
+          <div style={{ width: level * 100 + "%" }} />
         </div>
         {active && !paused && (!inSession || selected) && (
           <small>
             {status?.live?.[i] ? "Connected" : "Waiting for device"}
           </small>
         )}
+        {inSession &&
+          selected &&
+          defaultEndpoint &&
+          defaultEndpoint.id !== selected && (
+            <small>
+              Active recording device · System default: {defaultEndpoint.name}
+            </small>
+          )}
       </div>
     );
   });
@@ -1013,6 +1168,7 @@ export default function App() {
               </div>
               <div className="grid md:grid-cols-2">{devices}</div>
             </section>
+            {audioNotices()}
             <div className="flex gap-4 mt-3 justify-end items-center flex-wrap">
               {inSession && (
                 <small className="mr-auto">
@@ -1437,6 +1593,7 @@ export default function App() {
                 <button onClick={() => run(refresh)}>Refresh devices</button>
               </div>
             </section>
+            {audioNotices()}
             <section>
               <div className="row">
                 <div className="grow min-w-0">

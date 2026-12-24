@@ -1,12 +1,15 @@
 import {
   render,
+  renderHook,
   screen,
   fireEvent,
   cleanup,
   waitFor,
+  act,
 } from "@testing-library/react";
 import { test, expect, vi, afterEach } from "vitest";
 import App, { promptFor } from "./App";
+import { useAudioDevices, type DeviceSnapshot } from "./hooks/useAudioDevices";
 const api = vi.hoisted(() => vi.fn());
 // JSDOM lacks the native modal presentation API.
 if (!HTMLDialogElement.prototype.showModal)
@@ -18,15 +21,26 @@ vi.mock("@tauri-apps/api/core", () => ({
   convertFileSrc: (s: string) => s,
 }));
 const events = vi.hoisted(() => new Map());
+const listenSpy = vi.hoisted(() => ({
+  impl: null as null | ((name: string, cb: unknown) => Promise<() => void>),
+  unlisten: vi.fn(),
+  calls: [] as string[],
+}));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: async (name: string, cb: unknown) => {
+  listen: (name: string, cb: unknown) => {
+    listenSpy.calls.push(name);
     events.set(name, cb);
-    return () => {};
+    if (listenSpy.impl) return listenSpy.impl(name, cb);
+    return Promise.resolve(listenSpy.unlisten);
   },
 }));
 afterEach(() => {
   cleanup();
   api.mockReset();
+  events.clear();
+  listenSpy.impl = null;
+  listenSpy.unlisten.mockClear();
+  listenSpy.calls.length = 0;
 });
 test("GPU acceleration defaults to auto with a CPU override", async () => {
   open({ gpuWorker: true });
@@ -1219,4 +1233,432 @@ test("Queue speed uses sessionCompletedMs on resumed runs and ExplicitLanguage a
   const last = saves[saves.length - 1];
   expect(last.recognitionProfile).toBe("explicit_language");
   expect(last.language).not.toBe("auto");
+});
+
+test("useAudioDevices registers listener before snapshot, ignores stale revisions, falls back on null, and cleans up early unmount", async () => {
+  const order: string[] = [];
+  let resolveListen!: (fn: () => void) => void;
+  const unlistenLate = vi.fn();
+  listenSpy.impl = (name) => {
+    order.push(`listen:${name}`);
+    return new Promise((res) => {
+      resolveListen = res;
+    });
+  };
+  let resolveInitial!: (snap: DeviceSnapshot | null) => void;
+  const mockCall = vi.fn((action: string, _args?: object) => {
+    order.push(`call:${action}`);
+    if (action === "device_snapshot") {
+      return new Promise<DeviceSnapshot | null>((res) => {
+        resolveInitial = res;
+      });
+    }
+    return Promise.resolve([]);
+  });
+
+  const { result, unmount } = renderHook(() =>
+    useAudioDevices(mockCall as <T = unknown>(action: string, args?: object) => Promise<T>),
+  );
+  expect(order).toEqual(["listen:devices-changed"]);
+
+  // Listener resolves before initial snapshot call starts.
+  await act(async () => {
+    resolveListen(unlistenLate);
+  });
+  await waitFor(() => expect(order).toEqual(["listen:devices-changed", "call:device_snapshot"]));
+
+  // Newer event arrives before initial snapshot resolves; older initial snapshot must not clobber it.
+  await act(async () => {
+    events.get("devices-changed")({
+      payload: {
+        revision: 5,
+        inputs: [{ id: "mic-5", name: "Mic 5", default: true, available: true }],
+        outputs: [{ id: "out-5", name: "Out 5", default: true, available: true }],
+        stale: true,
+      },
+    });
+  });
+  await act(async () => {
+    resolveInitial({
+      revision: 3,
+      inputs: [{ id: "mic-3", name: "Mic 3", default: true, available: true }],
+      outputs: [],
+      stale: false,
+    });
+  });
+  expect(result.current.snapshot.revision).toBe(5);
+  expect(result.current.stale).toBe(true);
+  expect(result.current.devices[0][0].id).toBe("mic-5");
+
+  // Older and duplicate non-zero revisions are ignored; newer revision clears stale.
+  await act(async () => {
+    events.get("devices-changed")({
+      payload: {
+        revision: 4,
+        inputs: [{ id: "mic-4", name: "Mic 4", default: true, available: true }],
+        outputs: [],
+        stale: false,
+      },
+    });
+    events.get("devices-changed")({
+      payload: {
+        revision: 5,
+        inputs: [{ id: "mic-5-dup", name: "Dup", default: true, available: true }],
+        outputs: [],
+        stale: false,
+      },
+    });
+  });
+  expect(result.current.devices[0][0].id).toBe("mic-5");
+  expect(result.current.stale).toBe(true);
+
+  await act(async () => {
+    events.get("devices-changed")({
+      payload: {
+        revision: 6,
+        inputs: [{ id: "mic-6", name: "Mic 6", default: true, available: true }],
+        outputs: [{ id: "out-6", name: "Out 6", default: true, available: true }],
+        stale: false,
+      },
+    });
+  });
+  expect(result.current.snapshot.revision).toBe(6);
+  expect(result.current.stale).toBe(false);
+  expect(result.current.devices[0][0].id).toBe("mic-6");
+
+  unmount();
+  expect(unlistenLate).toHaveBeenCalledTimes(1);
+
+  // Unmount completing before listen resolves still disposes the late listener.
+  let resolveEarlyListen!: (fn: () => void) => void;
+  const earlyUnlisten = vi.fn();
+  listenSpy.impl = () =>
+    new Promise((res) => {
+      resolveEarlyListen = res;
+    });
+  const earlyCall = vi.fn(() => Promise.resolve(null));
+  const early = renderHook(() =>
+    useAudioDevices(earlyCall as <T = unknown>(action: string, args?: object) => Promise<T>),
+  );
+  early.unmount();
+  await act(async () => {
+    resolveEarlyListen(earlyUnlisten);
+  });
+  expect(earlyUnlisten).toHaveBeenCalledTimes(1);
+
+  // Null device_snapshot falls back cleanly to legacy "devices".
+  listenSpy.impl = null;
+  const legacyCall = vi.fn(async (action: string) => {
+    if (action === "device_snapshot") return null;
+    if (action === "devices") {
+      return [
+        [{ id: "legacy-mic", name: "Legacy Mic", default: true }],
+        [{ id: "legacy-out", name: "Legacy Out", default: true }],
+      ];
+    }
+    return null;
+  });
+  const legacy = renderHook(() =>
+    useAudioDevices(legacyCall as <T = unknown>(action: string, args?: object) => Promise<T>),
+  );
+  await waitFor(() =>
+    expect(legacy.result.current.devices[0][0]?.id).toBe("legacy-mic"),
+  );
+  await act(async () => {
+    await legacy.result.current.refresh();
+  });
+  expect(legacyCall.mock.calls.filter(([a]) => a === "devices")).toHaveLength(2);
+  legacy.unmount();
+});
+
+test("devices-changed updates Home and Settings dropdowns automatically and keeps missing pinned device disabled", async () => {
+  open(
+    {
+      deviceSnapshot: {
+        revision: 1,
+        inputs: [
+          { id: "mic", name: "Built-in Mic", default: true, available: true },
+          {
+            id: "pinned-gone",
+            name: "Saved device (Unavailable)",
+            default: false,
+            available: false,
+          },
+        ],
+        outputs: [
+          { id: "pc", name: "Speakers", default: true, available: true },
+        ],
+        stale: false,
+      },
+    },
+    undefined,
+    { mic: "pinned-gone", output: "" },
+  );
+  const baseImpl = api.getMockImplementation()!;
+  api.mockImplementation((cmd, payload) => {
+    if (payload.action === "device_snapshot") {
+      return Promise.resolve({
+        revision: 1,
+        inputs: [
+          { id: "mic", name: "Built-in Mic", default: true, available: true },
+          {
+            id: "pinned-gone",
+            name: "Saved device (Unavailable)",
+            default: false,
+            available: false,
+          },
+        ],
+        outputs: [
+          { id: "pc", name: "Speakers", default: true, available: true },
+        ],
+        stale: false,
+      });
+    }
+    return baseImpl(cmd, payload);
+  });
+
+  const homeMic = (await screen.findByRole("combobox", {
+    name: "Microphone",
+  })) as HTMLSelectElement;
+  await waitFor(() => expect(homeMic.value).toBe("pinned-gone"));
+  expect(homeMic.selectedOptions[0].disabled).toBe(true);
+  expect(dispatched("save")).toHaveLength(0);
+
+  await act(async () => {
+    events.get("devices-changed")({
+      payload: {
+        revision: 2,
+        inputs: [
+          { id: "mic", name: "Built-in Mic", default: true, available: true },
+          { id: "bt-mic", name: "Headset Mic", default: false, available: true },
+        ],
+        outputs: [
+          { id: "pc", name: "Speakers", default: true, available: true },
+          { id: "bt-out", name: "Headset Audio", default: false, available: true },
+        ],
+        stale: true,
+      },
+    });
+  });
+
+  expect(await screen.findByText(/Refreshing audio device list/i)).toBeTruthy();
+  expect(
+    Array.from(homeMic.options).some((o) => o.text === "Headset Mic"),
+  ).toBe(true);
+  expect(homeMic.value).toBe("pinned-gone");
+  expect(homeMic.selectedOptions[0].disabled).toBe(true);
+  const homeOut = screen.getByRole("combobox", {
+    name: "Computer audio",
+  }) as HTMLSelectElement;
+  expect(
+    Array.from(homeOut.options).some((o) => o.text === "Headset Audio"),
+  ).toBe(true);
+
+  await act(async () => {
+    events.get("devices-changed")({
+      payload: {
+        revision: 3,
+        inputs: [
+          { id: "mic", name: "Built-in Mic", default: true, available: true },
+          { id: "bt-mic", name: "Headset Mic", default: false, available: true },
+        ],
+        outputs: [
+          { id: "pc", name: "Speakers", default: true, available: true },
+          { id: "bt-out", name: "Headset Audio", default: false, available: true },
+        ],
+        stale: false,
+      },
+    });
+  });
+  expect(screen.queryByText(/Refreshing audio device list/i)).toBeNull();
+
+  fireEvent.click(screen.getByText("Settings"));
+  const settingsMic = (await screen.findByRole("combobox", {
+    name: "Microphone",
+  })) as HTMLSelectElement;
+  const settingsOut = screen.getByRole("combobox", {
+    name: "Computer audio",
+  }) as HTMLSelectElement;
+  expect(
+    Array.from(settingsMic.options).some((o) => o.text === "Headset Mic"),
+  ).toBe(true);
+  expect(
+    Array.from(settingsOut.options).some((o) => o.text === "Headset Audio"),
+  ).toBe(true);
+  expect(dispatched("devices")).toHaveLength(0);
+  expect(dispatched("save")).toHaveLength(0);
+});
+
+test("OS default output move during recording shows Switch audio banner requiring confirmation", async () => {
+  open({
+    status: {
+      mode: "recording",
+      ms: 2000,
+      levels: [0.2, 0.2],
+      live: [true, true],
+      sources: ["mic", "pc"],
+      warning: "",
+    },
+  });
+  const baseImpl = api.getMockImplementation()!;
+  api.mockImplementation((cmd, payload) => {
+    if (payload.action === "device_snapshot") {
+      return Promise.resolve({
+        revision: 1,
+        inputs: [{ id: "mic", name: "Built-in Mic", default: true, available: true }],
+        outputs: [
+          { id: "pc", name: "Speakers", default: true, available: true },
+          { id: "bt", name: "Headset", default: false, available: true },
+          { id: "dock", name: "Dock Audio", default: false, available: true },
+        ],
+        stale: false,
+      });
+    }
+    return baseImpl(cmd, payload);
+  });
+
+  await screen.findByText("Pause");
+  const outSelect = screen.getByRole("combobox", {
+    name: "Computer audio",
+  }) as HTMLSelectElement;
+  await waitFor(() => expect(outSelect.value).toBe("pc"));
+  expect(screen.queryByRole("button", { name: "Switch audio" })).toBeNull();
+
+  await act(async () => {
+    events.get("devices-changed")({
+      payload: {
+        revision: 2,
+        inputs: [{ id: "mic", name: "Built-in Mic", default: true, available: true }],
+        outputs: [
+          { id: "pc", name: "Speakers", default: false, available: true },
+          { id: "bt", name: "Headset", default: true, available: true },
+          { id: "dock", name: "Dock Audio", default: false, available: true },
+        ],
+        stale: false,
+      },
+    });
+  });
+
+  const btSwitchBtn = await screen.findByRole("button", {
+    name: "Switch audio",
+  });
+  expect(btSwitchBtn.closest('[role="status"]')?.textContent).toContain(
+    "Headset",
+  );
+  expect(outSelect.value).toBe("pc");
+  expect(dispatched("switch")).toHaveLength(0);
+
+  fireEvent.click(screen.getByRole("button", { name: "Keep current" }));
+  expect(screen.queryByRole("button", { name: "Switch audio" })).toBeNull();
+
+  await act(async () => {
+    events.get("devices-changed")({
+      payload: {
+        revision: 3,
+        inputs: [{ id: "mic", name: "Built-in Mic", default: true, available: true }],
+        outputs: [
+          { id: "pc", name: "Speakers", default: false, available: true },
+          { id: "bt", name: "Headset", default: false, available: true },
+          { id: "dock", name: "Dock Audio", default: true, available: true },
+        ],
+        stale: false,
+      },
+    });
+  });
+
+  const switchBtn = await screen.findByRole("button", { name: "Switch audio" });
+  expect(switchBtn.closest('[role="status"]')?.textContent).toContain(
+    "Dock Audio",
+  );
+  fireEvent.click(switchBtn);
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog.textContent).toContain("Dock Audio");
+  expect(dispatched("switch")).toHaveLength(0);
+
+  fireEvent.click(screen.getByRole("button", { name: "Switch source" }));
+  expect(dispatched("switch")).toEqual([
+    { channel: 1, device: "dock", confirmed: true },
+  ]);
+});
+
+test("disconnected active mic shows 0% meter width and recovery clears disconnect warning immediately", async () => {
+  let status = {
+    mode: "recording",
+    ms: 3000,
+    levels: [0.65, 0.2],
+    live: [false, true],
+    sources: ["mic", "pc"],
+    warning: "Microphone disconnected. Recording silence until it returns.",
+  };
+  open();
+  const baseImpl = api.getMockImplementation()!;
+  api.mockImplementation((cmd, payload) => {
+    if (payload.action === "snapshot") {
+      return Promise.resolve({
+        status,
+        items: [],
+        models: [],
+        root: "D:/Old",
+        notice: "",
+        transfer: "",
+      });
+    }
+    return baseImpl(cmd, payload);
+  });
+
+  await screen.findByText("Waiting for device");
+  expect(
+    screen.getByText("Microphone disconnected. Recording silence until it returns."),
+  ).toBeTruthy();
+  const meters = document.querySelectorAll(".meter > div") as NodeListOf<HTMLDivElement>;
+  expect(meters).toHaveLength(2);
+  expect(meters[0].style.width).toBe("0%");
+  expect(meters[1].style.width).toBe("20%");
+
+  status = {
+    mode: "recording",
+    ms: 3500,
+    levels: [0.35, 0.2],
+    live: [true, true],
+    sources: ["mic", "pc"],
+    warning: "",
+  };
+
+  await waitFor(
+    () => {
+      expect(screen.queryByText("Waiting for device")).toBeNull();
+      expect(
+        screen.queryByText(
+          "Microphone disconnected. Recording silence until it returns.",
+        ),
+      ).toBeNull();
+      expect(screen.getAllByText("Connected")).toHaveLength(2);
+    },
+    { timeout: 1000 },
+  );
+  const recoveredMeters = document.querySelectorAll(
+    ".meter > div",
+  ) as NodeListOf<HTMLDivElement>;
+  expect(recoveredMeters[0].style.width).toBe("35%");
+});
+
+test("Home and Settings omit WASAPI rev and Capturing WAV to staging jargon", async () => {
+  open({
+    status: {
+      mode: "recording",
+      ms: 1000,
+      levels: [0.1, 0.1],
+      live: [true, true],
+      sources: ["mic", "pc"],
+      warning: "",
+    },
+  });
+  await screen.findByText("Pause");
+  expect(document.body.textContent).not.toMatch(/WASAPI rev/i);
+  expect(document.body.textContent).not.toMatch(/Capturing WAV to staging/i);
+
+  fireEvent.click(screen.getByText("Settings"));
+  await screen.findByRole("combobox", { name: "Microphone" });
+  expect(document.body.textContent).not.toMatch(/WASAPI rev/i);
+  expect(document.body.textContent).not.toMatch(/Capturing WAV to staging/i);
 });

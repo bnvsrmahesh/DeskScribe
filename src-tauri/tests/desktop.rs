@@ -69,3 +69,51 @@ fn validates_preferences_and_actions() {
     assert!(!can_start("recording"));
     assert!(can_start(""));
 }
+
+#[test]
+fn device_snapshot_bridge_preserves_missing_endpoints_and_serializes_camel_case() {
+    use meeting_assistant::device_monitor::{AudioBackend, DeviceEndpoint, DeviceMonitor};
+    use meeting_assistant::devices::inject_missing_endpoints;
+    use std::sync::Arc;
+
+    struct FakeBackend;
+    impl AudioBackend for FakeBackend {
+        fn scan(&self) -> anyhow::Result<(Vec<DeviceEndpoint>, Vec<DeviceEndpoint>)> {
+            Ok((
+                vec![DeviceEndpoint {
+                    id: "mic-1".into(),
+                    name: "Built-in Mic".into(),
+                    available: true,
+                    default: true,
+                }],
+                vec![DeviceEndpoint {
+                    id: "out-1".into(),
+                    name: "Speakers".into(),
+                    available: true,
+                    default: true,
+                }],
+            ))
+        }
+        fn subscribe(&self, _signal: Box<dyn Fn(bool) + Send + Sync>) -> anyhow::Result<Box<dyn Send>> {
+            Ok(Box::new(()))
+        }
+    }
+
+    let monitor = DeviceMonitor::start(Arc::new(FakeBackend), Arc::new(|_| {}));
+    let snap = monitor.snapshot();
+    let payload = serde_json::to_value(inject_missing_endpoints(
+        &snap,
+        ["mic-pinned-missing", ""],
+        ["", "out-active-missing"],
+    ))
+    .unwrap();
+    assert_eq!(payload["revision"], 1);
+    assert_eq!(payload["stale"], false);
+    assert_eq!(payload["inputs"].as_array().unwrap().len(), 2);
+    assert_eq!(payload["inputs"][1]["id"], "mic-pinned-missing");
+    assert_eq!(payload["inputs"][1]["available"], false);
+    assert_eq!(payload["outputs"].as_array().unwrap().len(), 2);
+    assert_eq!(payload["outputs"][1]["id"], "out-active-missing");
+    assert_eq!(payload["outputs"][1]["available"], false);
+    monitor.shutdown();
+}
