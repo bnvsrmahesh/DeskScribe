@@ -296,10 +296,13 @@ mod tests {
     #[test]
     fn disconnect_zeroes_meter_keeps_healthy_track_and_clears_warning_on_recovery() {
         use std::sync::atomic::AtomicU8;
-        // 0 = healthy, 1 = drop mic + emit Health(0, false), 2 = emit duplicate Health(0, false) after stray sample,
-        // 3 = recover mic, 4 = drop mic, 5 = emit Gap while disconnected, 6 = recover mic (gap notice preserved).
+        // 0 = healthy, 1 = drop mic + emit Health(0, false), 2 = emit duplicate Health(0, false) after stray sample
+        // plus a stray sample after Health(0, false), 3 = recover mic, 4 = drop mic,
+        // 5 = emit Gap while disconnected, 6 = recover mic (gap notice preserved).
         static PHASE: AtomicU8 = AtomicU8::new(0);
+        static DUP_DROP_SENT: AtomicBool = AtomicBool::new(false);
         PHASE.store(0, SeqCst);
+        DUP_DROP_SENT.store(false, SeqCst);
 
         fn controlled(
             ch: usize,
@@ -329,6 +332,8 @@ mod tests {
                         sent_dup_drop = true;
                         let _ = tx.send(Event::Samples(0, offset + n * 160, vec![0.5; 160], 16000));
                         let _ = tx.send(Event::Health(0, false));
+                        let _ = tx.send(Event::Samples(0, offset + (n + 1) * 160, vec![0.5; 160], 16000));
+                        DUP_DROP_SENT.store(true, SeqCst);
                     } else if phase == 3 && !sent_recover {
                         sent_recover = true;
                         let _ = tx.send(Event::Health(0, true));
@@ -384,9 +389,14 @@ mod tests {
         assert!(after_drop.live[1]);
         assert!(after_drop.warning.contains("disconnected"), "warning was: {}", after_drop.warning);
 
-        // Second Health(0, false) after a stray sample must still zero levels[0].
+        // Second Health(0, false) after a stray sample (and stray sample after it) must keep levels[0] == 0.0.
         PHASE.store(2, SeqCst);
-        thread::sleep(Duration::from_millis(80));
+        let begin = Instant::now();
+        while !DUP_DROP_SENT.load(SeqCst) {
+            assert!(begin.elapsed() < Duration::from_secs(4), "timed out waiting for DUP_DROP_SENT");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(30));
         assert_eq!(recorder.snapshot().levels[0], 0.0);
         assert_eq!(recorder.snapshot().live, [false, true]);
 
@@ -415,6 +425,117 @@ mod tests {
                 .chunks_exact(4)
                 .any(|frame| frame[..2] == [0, 0] && frame[2..] != [0, 0])
         );
+    }
+    #[test]
+    fn switch_preserves_packet_loss_gap_notice_and_clears_disconnect_or_switch_failed() {
+        use std::sync::atomic::AtomicU8;
+        static SW_PHASE: AtomicU8 = AtomicU8::new(0);
+        SW_PHASE.store(0, SeqCst);
+
+        fn controlled(
+            ch: usize,
+            id: String,
+            tx: mpsc::SyncSender<Event>,
+            stop: Arc<Stop>,
+            _start: u64,
+            offset: u64,
+        ) {
+            if tx.send(Event::Health(ch, id != "unavailable")).is_err() || id == "unavailable" {
+                return;
+            }
+            let mut n = 0u64;
+            let mut sent_gap = false;
+            let mut sent_drop = false;
+            let mut sent_peer_drop = false;
+            while !stop.stopped() {
+                let phase = SW_PHASE.load(SeqCst);
+                if ch == 0 {
+                    if phase == 1 && id == "mic-b" && !sent_drop {
+                        sent_drop = true;
+                        let _ = tx.send(Event::Health(0, false));
+                    } else if phase == 2 && id == "mic-c" && !sent_gap {
+                        sent_gap = true;
+                        let _ = tx.send(Event::Gap(0, offset + n * 160, Discontinuity::Missing(320)));
+                    }
+                    if tx
+                        .send(Event::Samples(0, offset + n * 160, vec![0.25; 160], 16000))
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else {
+                    if phase == 3 && !sent_peer_drop {
+                        sent_peer_drop = true;
+                        let _ = tx.send(Event::Health(1, false));
+                    }
+                    if phase < 3
+                        && tx
+                            .send(Event::Samples(1, offset + n * 160, vec![-0.25; 160], 16000))
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                n += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Library::open(temp.path().into()).unwrap());
+        let id = db.reserve(chrono::Local::now().fixed_offset()).unwrap();
+        let mut recorder = Recorder::default();
+        recorder
+            .launch(db.clone(), Some(id), ["mic-a".into(), "spk-b".into()], controlled)
+            .unwrap();
+        let wait_for = |pred: fn(&Status) -> bool, label: &str| {
+            let begin = Instant::now();
+            while !pred(&recorder.snapshot()) {
+                assert!(
+                    begin.elapsed() < Duration::from_secs(4),
+                    "timed out waiting for {label}: {:?}",
+                    recorder.snapshot().warning
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(|s| s.mode == "recording" && s.live == [true, true], "initial recording");
+
+        // 1. Clean switch clears that channel's switch-failed warning.
+        recorder.switch(0, "unavailable".into()).unwrap();
+        wait_for(|s| s.warning == "Microphone switch failed. Previous device kept.", "switch failed warning");
+        recorder.switch(0, "mic-b".into()).unwrap();
+        wait_for(|s| s.sources[0].as_deref() == Some("mic-b") && s.warning.is_empty(), "switch cleared switch-failed warning");
+
+        // 2. Clean switch clears that channel's disconnect warning.
+        SW_PHASE.store(1, SeqCst);
+        wait_for(|s| s.live == [false, true] && s.warning.contains("disconnected"), "mic-b disconnect");
+        recorder.switch(0, "mic-c".into()).unwrap();
+        wait_for(|s| s.sources[0].as_deref() == Some("mic-c") && s.live == [true, true] && s.warning.is_empty(), "switch cleared disconnect warning");
+
+        // 3. Clean switch preserves a genuine packet-loss gap warning.
+        SW_PHASE.store(2, SeqCst);
+        wait_for(|s| s.warning.contains("ms gap"), "packet-loss gap warning");
+        let gap_before = recorder.snapshot().warning;
+        recorder.switch(0, "mic-d".into()).unwrap();
+        wait_for(|s| s.sources[0].as_deref() == Some("mic-d"), "switch to mic-d");
+        assert_eq!(recorder.snapshot().warning, gap_before);
+
+        // 4. Even when the peer channel is down, clean switch on ch0 must NOT overwrite ch0's surviving gap notice.
+        SW_PHASE.store(3, SeqCst);
+        wait_for(|s| s.live == [true, false] && s.warning.contains("disconnected"), "peer disconnect");
+        // Re-emit gap notice on ch0 so s.warning holds ch0's gap notice while ch1 is disconnected.
+        recorder.switch(0, "mic-c".into()).unwrap();
+        wait_for(|s| s.sources[0].as_deref() == Some("mic-c"), "switch back to mic-c");
+        SW_PHASE.store(2, SeqCst);
+        wait_for(|s| s.warning.contains("ms gap"), "gap warning while peer down");
+        let gap_while_peer_down = recorder.snapshot().warning;
+        recorder.switch(0, "mic-e".into()).unwrap();
+        wait_for(|s| s.sources[0].as_deref() == Some("mic-e"), "switch to mic-e");
+        assert_eq!(recorder.snapshot().warning, gap_while_peer_down);
+
+        recorder.control(Command::Stop).unwrap();
+        wait(&recorder.status, "");
     }
 }
 use std::{
@@ -678,13 +799,15 @@ fn run(
                 for packet in packets {
                     match packet {
                         Event::Samples(ch, stamp, data, rate) => {
-                            s.levels[ch] = data
-                                .iter()
-                                .map(|v| v.abs())
-                                .fold(0., f32::max)
-                                .min(1.0)
-                                .sqrt();
-                            last[ch] = Instant::now();
+                            if s.live[ch] {
+                                s.levels[ch] = data
+                                    .iter()
+                                    .map(|v| v.abs())
+                                    .fold(0., f32::max)
+                                    .min(1.0)
+                                    .sqrt();
+                                last[ch] = Instant::now();
+                            }
                             if let Some((at, lost)) = line.push(ch, stamp, &data, rate) {
                                 s.warning = gap_message(ch, at, lost);
                                 gaps.push(s.warning.clone());
@@ -741,8 +864,14 @@ fn run(
                                         target.saturating_sub(at).div_ceil(16)
                                     ));
                                 }
-                                disconnect_warning[channel] = None;
-                                if s.warning.starts_with(SOURCE[channel]) {
+                                let was_disconnect_msg = disconnect_warning[channel].take();
+                                let switch_failed = format!(
+                                    "{} switch failed. Previous device kept.",
+                                    SOURCE[channel]
+                                );
+                                if was_disconnect_msg.as_deref() == Some(s.warning.as_str())
+                                    || s.warning == switch_failed
+                                {
                                     s.warning.clear();
                                 }
                                 if s.warning.is_empty()
