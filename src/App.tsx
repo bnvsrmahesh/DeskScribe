@@ -5,7 +5,14 @@ import { useAudioDevices, type Device } from "./hooks/useAudioDevices";
 import { ProjectsView } from "./projects/ProjectsView";
 import { NeedsReviewView } from "./projects/NeedsReviewView";
 import { EmbeddingModelsSection } from "./projects/EmbeddingModelsSection";
+import type {
+  MeetingOrgSummary,
+  ProjectSummary,
+  StartOrgIntent,
+} from "./types/organization";
 import {
+  Lock,
+  Unlock,
   House,
   History,
   ListMusic,
@@ -51,6 +58,7 @@ type Item = {
   audioBytes?: number;
   warning?: string;
   failure?: string;
+  org?: MeetingOrgSummary;
 };
 type AudioFile = Item & { audioBytes: number };
 type LinePart = {
@@ -368,8 +376,12 @@ export default function App() {
     [editOriginals, setEditOriginals] = useState<Line[]>([]),
     [pendingCorrection, setPendingCorrection] = useState<Correction | null>(null),
     [renamingSpeaker, setRenamingSpeaker] = useState<string | null>(null),
-    [speakerDraft, setSpeakerDraft] = useState("");
+    [speakerDraft, setSpeakerDraft] = useState(""),
+    [activeProjects, setActiveProjects] = useState<ProjectSummary[]>([]),
+    [startProjectChoice, setStartProjectChoice] = useState<string>("auto"),
+    [startManualTitle, setStartManualTitle] = useState<string>("");
   const player = useRef<HTMLAudioElement>(null),
+    playbackLeaseRef = useRef<string | null>(null),
     libraryRevision = useRef(0),
     lastSnapshotMeta = useRef({ revision: -1, query: "", audioFiles: false }),
     hasSnapshot = useRef(false),
@@ -562,15 +574,52 @@ export default function App() {
   }, [info]);
   const act = (action: string, args: object = {}) =>
     run(() => call(action, args));
+  function releasePlaybackLease() {
+    const leaseId = playbackLeaseRef.current;
+    if (!leaseId) return;
+    playbackLeaseRef.current = null;
+    void call("org_playback_lease_release", { leaseId }).catch(() => {});
+  }
+  function acquirePlaybackLease(meetingId: number) {
+    releasePlaybackLease();
+    const leaseId = `ui-${meetingId}-${Date.now()}`;
+    playbackLeaseRef.current = leaseId;
+    void call("org_playback_lease_acquire", { meetingId, leaseId }).catch(() => {
+      if (playbackLeaseRef.current === leaseId) playbackLeaseRef.current = null;
+    });
+  }
+  useEffect(() => {
+    if (page === 0 || page === 5) {
+      void call<ProjectSummary[]>("projects_list", { includeArchived: false })
+        .then((rows) => setActiveProjects(Array.isArray(rows) ? rows : []))
+        .catch(() => {});
+    }
+    if (page !== 5) {
+      releasePlaybackLease();
+    }
+  }, [page]);
+  useEffect(() => () => releasePlaybackLease(), []);
   function start(testing = false) {
     const single = ids.includes("");
+    const orgIntent: StartOrgIntent =
+      startProjectChoice === "auto"
+        ? { mode: "auto", projectId: null, title: startManualTitle.trim() || null }
+        : startProjectChoice === "unfiled"
+          ? { mode: "unfiled", projectId: null, title: startManualTitle.trim() || null }
+          : {
+              mode: "explicit_project",
+              projectId: Number(startProjectChoice),
+              title: startManualTitle.trim() || null,
+            };
     const begin = () =>
       run(async () => {
         await call(testing ? "test" : "start", {
           ids,
           single,
           confirmed: true,
+          ...(testing ? {} : { orgIntent }),
         });
+        if (!testing) setStartManualTitle("");
         go(0);
       });
     dialog({
@@ -1209,6 +1258,33 @@ export default function App() {
                 <div className="clock">
                   {clock(active ? status?.ms || 0 : 0)}
                 </div>
+                {!active && (
+                  <div
+                    className="flex gap-2 flex-wrap justify-center"
+                    style={{ marginBottom: 10 }}
+                    data-testid="home-org-intent"
+                  >
+                    <select
+                      aria-label="Recording project"
+                      value={startProjectChoice}
+                      onChange={(e) => setStartProjectChoice(e.target.value)}
+                    >
+                      <option value="auto">Project: Auto-detect</option>
+                      <option value="unfiled">Project: Keep Unfiled</option>
+                      {activeProjects.map((p) => (
+                        <option key={p.project.id} value={String(p.project.id)}>
+                          Project: {p.project.name}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      aria-label="Meeting title"
+                      value={startManualTitle}
+                      placeholder="Optional meeting title"
+                      onChange={(e) => setStartManualTitle(e.target.value)}
+                    />
+                  </div>
+                )}
                 {sharedControls()}
                 <p>
                   {test
@@ -2287,6 +2363,74 @@ export default function App() {
                   Delete
                 </button>
               </div>
+              <div
+                className="flex gap-2 flex-wrap items-center mt-3"
+                data-testid="meeting-org-locks"
+              >
+                <span className="muted" style={{ fontSize: 12 }}>
+                  {meeting.org?.primaryProjectName
+                    ? `Project: ${meeting.org.primaryProjectName}`
+                    : "Unfiled"}
+                  {meeting.org?.meetingType ? ` · ${meeting.org.meetingType}` : ""}
+                  {meeting.org?.audience ? ` · ${meeting.org.audience}` : ""}
+                </span>
+                {(
+                  [
+                    ["project", "Project", Boolean(meeting.org?.projectLocked)],
+                    ["title", "Title", Boolean(meeting.org?.titleLocked)],
+                    ["type", "Type", Boolean(meeting.org?.typeLocked)],
+                    ["audience", "Audience", Boolean(meeting.org?.audienceLocked)],
+                  ] as const
+                ).map(([field, label, locked]) => (
+                  <button
+                    key={field}
+                    type="button"
+                    className="ghost"
+                    aria-pressed={locked}
+                    title={`${locked ? "Unlock" : "Lock"} ${label} against automatic updates`}
+                    onClick={() =>
+                      run(async () => {
+                        await call("meeting_field_lock", {
+                          id: meeting.id,
+                          field,
+                          locked: !locked,
+                        });
+                        const key = `${field}Locked` as
+                          | "projectLocked"
+                          | "titleLocked"
+                          | "typeLocked"
+                          | "audienceLocked";
+                        select({
+                          ...meeting,
+                          org: meeting.org
+                            ? { ...meeting.org, [key]: !locked }
+                            : undefined,
+                        });
+                        tell(`${label} ${!locked ? "locked" : "unlocked"}.`);
+                      })
+                    }
+                  >
+                    {locked ? <Lock size={13} /> : <Unlock size={13} />} {label}
+                  </button>
+                ))}
+                {meeting.org?.primaryProjectId != null ? (
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() =>
+                      run(async () => {
+                        await call("set_confirmed_example", {
+                          id: meeting.id,
+                          enabled: true,
+                        });
+                        tell("Added as a local learning example.");
+                      })
+                    }
+                  >
+                    Use as learning example
+                  </button>
+                ) : null}
+              </div>
               {meeting.warning && <p className="alert">{meeting.warning}</p>}
               {meeting.failure && <p className="alert">{meeting.failure}</p>}
               {audio ? (
@@ -2296,6 +2440,9 @@ export default function App() {
                   controls
                   preload="metadata"
                   src={audio}
+                  onPlay={() => acquirePlaybackLease(meeting.id)}
+                  onPause={() => releasePlaybackLease()}
+                  onEnded={() => releasePlaybackLease()}
                 />
               ) : (
                 <p className="mt-5">

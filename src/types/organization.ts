@@ -14,6 +14,14 @@ export type TermKind =
   | "person"
   | "exclusion";
 
+export type IntentMode = "auto" | "explicit_project" | "unfiled";
+
+export interface StartOrgIntent {
+  mode: IntentMode;
+  projectId: number | null;
+  title?: string | null;
+}
+
 export interface ProjectTerm {
   id: number;
   projectId: number;
@@ -68,6 +76,23 @@ export interface ProjectRemovePreview {
   secondaryMeetingCount: number;
 }
 
+export interface MeetingOrgSummary {
+  meetingId: number;
+  primaryProjectId: number | null;
+  primaryProjectName: string | null;
+  meetingType: string;
+  audience: string;
+  topic: string | null;
+  organizationState: string;
+  assignmentSource: string;
+  projectLocked: boolean;
+  titleLocked: boolean;
+  typeLocked: boolean;
+  audienceLocked: boolean;
+  placementRevision: number;
+  layoutVersion: number;
+}
+
 export interface OrgChangeRequest {
   meetingId: number;
   projectId?: FieldPatch<number>;
@@ -75,40 +100,89 @@ export interface OrgChangeRequest {
   meetingType?: string | null;
   audience?: string | null;
   topic?: FieldPatch<string>;
+  targetRoot?: string | null;
+  expectedRevision?: number | null;
+  neutral?: boolean;
 }
 
 export interface PlannedMoveItem {
   meetingId: number;
+  expectedRevision: number;
   root: string;
+  targetRoot: string;
   oldRelativePath: string;
   newRelativePath: string;
-  oldTitle: string;
-  newTitle: string;
+  oldLayoutVersion: number;
   projectId: number | null;
-  projectName: string | null;
+  projectRevision?: number | null;
+  projectFolderKey?: string | null;
+  assignmentSource: string;
+  title: string;
   meetingType: string;
   audience: string;
-  metadataOnly: boolean;
+  topic: string | null;
   crossDrive: boolean;
   blockedReason: string | null;
 }
 
 export interface MovePreviewPlan {
   handleId: string;
-  expiresAt: number;
+  expiresAtUtc: number;
   items: PlannedMoveItem[];
+}
+
+export interface BatchItemOutcome {
+  meetingId: number;
+  status: string;
+  historyId: number | null;
+  error: string | null;
+  newFolder: string | null;
+  needsOriginalRemovalConfirm: boolean;
+}
+
+export interface BatchMoveResult {
+  outcomes: BatchItemOutcome[];
 }
 
 export interface HistoricalPreviewItem {
   meetingId: number;
-  currentPath: string;
-  proposedPath: string;
-  proposedProjectId: number | null;
-  proposedProjectName: string | null;
-  proposedTitle: string;
+  selected: boolean;
+  currentFolder: string;
+  proposedFolder: string;
+  root: string;
+  projectId: number | null;
+  projectName: string | null;
+  title: string;
   meetingType: string;
-  reason: string;
-  blockedReason: string | null;
+  audience: string;
+  topic: string | null;
+  eligible: boolean;
+  skipReason: string | null;
+  placementRevision: number;
+}
+
+export interface OrgSuggestionItem {
+  meetingId: number;
+  title: string;
+  createdAt: string;
+  folder: string;
+  currentProjectId: number | null;
+  currentProjectName: string | null;
+  suggestedProjectId: number | null;
+  suggestedProjectName: string | null;
+  competingProjectId: number | null;
+  competingProjectName: string | null;
+  suggestedType: string;
+  suggestedTitle: string;
+  suggestedAudience: string;
+  confidence: number;
+  state: string;
+  conflictDetected: boolean;
+  reasonCodes: string[];
+  evidence: unknown;
+  candidates: unknown;
+  confirmedExample: boolean;
+  org: MeetingOrgSummary;
 }
 
 export interface OrgHistoryEntry {
@@ -145,6 +219,7 @@ export interface EmbeddingModelInfo {
   useCase: string;
   installed: boolean;
   recommended: boolean;
+  autoFileEligible?: boolean;
 }
 
 export interface ReindexStatus {

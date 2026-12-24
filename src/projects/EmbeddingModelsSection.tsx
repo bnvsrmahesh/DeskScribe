@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Download, Trash2, RefreshCw, X } from "lucide-react";
+import { Download, FolderUp, Trash2, RefreshCw, RotateCcw, X } from "lucide-react";
 import type { EmbeddingModelsPayload } from "../types/organization";
 
 type DispatchFn = <T = unknown>(action: string, args?: Record<string, unknown>) => Promise<T>;
@@ -24,6 +24,9 @@ export function EmbeddingModelsSection({
   onNotice: (msg: string) => void;
 }) {
   const [data, setData] = useState<EmbeddingModelsPayload | null>(null);
+  const [importModelId, setImportModelId] = useState<string | null>(null);
+  const [importPath, setImportPath] = useState("");
+  const [busy, setBusy] = useState(false);
 
   async function refresh() {
     try {
@@ -38,11 +41,48 @@ export function EmbeddingModelsSection({
     void refresh();
   }, []);
 
-  const activeInstalled = Boolean(
-    data?.models.some(
-      (m) => m.installed && (m.id === selectedModel || (!selectedModel && m.recommended))
-    )
+  const activeModel = data?.models.find(
+    (m) => m.id === selectedModel || (!selectedModel && m.recommended)
   );
+  const activeInstalled = Boolean(activeModel?.installed);
+  const activeAutoFileEligible = Boolean(
+    data?.autoFileEligible && activeInstalled && (activeModel?.autoFileEligible ?? data?.autoFileEligible)
+  );
+
+  async function handleImportModel() {
+    if (!importModelId || !importPath.trim()) {
+      onNotice("Enter a local folder path containing model.onnx and tokenizer.json.");
+      return;
+    }
+    setBusy(true);
+    try {
+      await call("embedding_model_import", {
+        modelId: importModelId,
+        sourceDir: importPath.trim(),
+      });
+      setImportModelId(null);
+      setImportPath("");
+      await refresh();
+      onNotice("Embedding model imported and verified.");
+    } catch (err) {
+      onNotice(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResetLearning() {
+    setBusy(true);
+    try {
+      const res = await call<{ cleared?: number }>("reset_learning", { confirmed: true });
+      const count = res?.cleared ?? 0;
+      onNotice(`Cleared ${count} local learning example${count === 1 ? "" : "s"}.`);
+    } catch (err) {
+      onNotice(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
     <section className="card" style={{ marginTop: 14 }} data-testid="embedding-models-section">
@@ -65,10 +105,10 @@ export function EmbeddingModelsSection({
           <input
             type="checkbox"
             checked={autoFileEnabled}
-            disabled={!data?.autoFileEligible || !activeInstalled}
+            disabled={!activeAutoFileEligible}
             onChange={(e) => onChangeSetting({ autoFileEnabled: e.target.checked })}
           />
-          Opt-in Automatic Filing (requires verified semantic model; off by default)
+          Opt-in Automatic Filing (requires benchmark-verified semantic model; off by default)
         </label>
       </div>
 
@@ -87,10 +127,13 @@ export function EmbeddingModelsSection({
               style={{ justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}
             >
               <div style={{ flex: 1 }}>
-                <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                <div className="row" style={{ gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                   <strong>{m.name}</strong>
                   {m.recommended ? <span className="pill">Recommended</span> : null}
                   {m.installed ? <span className="pill">Installed</span> : null}
+                  {m.autoFileEligible ? (
+                    <span className="pill">Auto-File Verified</span>
+                  ) : null}
                   {m.gated ? <span className="pill">Local Import Only</span> : null}
                 </div>
                 <div className="muted" style={{ fontSize: 12 }}>
@@ -120,7 +163,19 @@ export function EmbeddingModelsSection({
                       <Trash2 size={14} />
                     </button>
                   </>
-                ) : !m.gated ? (
+                ) : m.gated ? (
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={busy}
+                    onClick={() => {
+                      setImportModelId(m.id);
+                      setImportPath("");
+                    }}
+                  >
+                    <FolderUp size={14} /> Import Local Folder
+                  </button>
+                ) : (
                   <button
                     type="button"
                     className="ghost"
@@ -133,45 +188,73 @@ export function EmbeddingModelsSection({
                   >
                     <Download size={14} /> {data.downloading === m.id ? "Downloading…" : "Download"}
                   </button>
-                ) : null}
+                )}
               </div>
             </div>
           ))}
         </div>
       ) : null}
 
-      {data && activeInstalled ? (
-        <div className="row" style={{ gap: 8, marginTop: 12, alignItems: "center" }}>
-          <button
-            type="button"
-            className="ghost"
-            disabled={data.reindex.running}
-            onClick={() =>
-              void call("embedding_reindex", {
-                modelId: selectedModel || data.recommendedModel,
-              })
-                .then(refresh)
-                .catch((e) => onNotice(String(e)))
-            }
-          >
-            <RefreshCw size={14} /> {data.reindex.running ? "Reindexing…" : "Reindex Embeddings"}
+      {importModelId ? (
+        <div className="item-row" style={{ marginTop: 10, gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <input
+            type="text"
+            value={importPath}
+            onChange={(e) => setImportPath(e.target.value)}
+            placeholder="Path to local folder with model.onnx & tokenizer.json"
+            style={{ flex: 1, minWidth: 260 }}
+          />
+          <button type="button" className="primary" disabled={busy} onClick={() => void handleImportModel()}>
+            Verify &amp; Import
           </button>
-          {data.reindex.running ? (
+          <button type="button" className="ghost" onClick={() => setImportModelId(null)}>
+            Cancel
+          </button>
+        </div>
+      ) : null}
+
+      <div className="row" style={{ gap: 8, marginTop: 12, alignItems: "center", flexWrap: "wrap" }}>
+        {data && activeInstalled ? (
+          <>
             <button
               type="button"
               className="ghost"
-              onClick={() => void call("embedding_reindex_cancel", {}).then(refresh)}
+              disabled={data.reindex.running}
+              onClick={() =>
+                void call("embedding_reindex", {
+                  modelId: selectedModel || data.recommendedModel,
+                })
+                  .then(refresh)
+                  .catch((e) => onNotice(String(e)))
+              }
             >
-              <X size={14} /> Cancel
+              <RefreshCw size={14} /> {data.reindex.running ? "Reindexing…" : "Reindex Embeddings"}
             </button>
-          ) : null}
-          {data.reindex.meetingsIndexed > 0 ? (
-            <span className="muted" style={{ fontSize: 12 }}>
-              Indexed {data.reindex.projectsIndexed} projects, {data.reindex.meetingsIndexed} meetings.
-            </span>
-          ) : null}
-        </div>
-      ) : null}
+            {data.reindex.running ? (
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => void call("embedding_reindex_cancel", {}).then(refresh)}
+              >
+                <X size={14} /> Cancel
+              </button>
+            ) : null}
+            {data.reindex.meetingsIndexed > 0 ? (
+              <span className="muted" style={{ fontSize: 12 }}>
+                Indexed {data.reindex.projectsIndexed} projects, {data.reindex.meetingsIndexed} meetings.
+              </span>
+            ) : null}
+          </>
+        ) : null}
+        <button
+          type="button"
+          className="ghost"
+          disabled={busy}
+          onClick={() => void handleResetLearning()}
+        >
+          <RotateCcw size={14} /> Reset Learning Examples
+        </button>
+      </div>
     </section>
   );
 }

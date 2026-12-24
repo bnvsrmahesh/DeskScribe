@@ -10,6 +10,7 @@ import {
   Pencil,
 } from "lucide-react";
 import {
+  type BatchMoveResult,
   type HistoricalPreviewItem,
   type MovePreviewPlan,
   type ProjectInput,
@@ -18,7 +19,7 @@ import {
   type ProjectSummary,
   type ProjectTermInput,
   type TermKind,
-  fieldClear,
+  fieldKeep,
   fieldSet,
 } from "../types/organization";
 
@@ -170,9 +171,12 @@ export function ProjectsView({
       const items = await call<HistoricalPreviewItem[]>("org_historical_preview", {});
       const list = Array.isArray(items) ? items : [];
       setHistoricalItems(list);
+      // Historical items MUST start unchecked by default so nothing moves without explicit user selection.
       const sel: Record<number, boolean> = {};
       for (const item of list) {
-        if (!item.blockedReason) sel[item.meetingId] = true;
+        if (item.eligible && item.selected) {
+          sel[item.meetingId] = true;
+        }
       }
       setHistoricalSelected(sel);
       setHistoricalOpen(true);
@@ -185,10 +189,10 @@ export function ProjectsView({
 
   async function handleApplyHistorical() {
     const chosen = historicalItems.filter(
-      (i) => historicalSelected[i.meetingId] && !i.blockedReason
+      (i) => historicalSelected[i.meetingId] && i.eligible
     );
     if (chosen.length === 0) {
-      onNotice("Select at least one meeting to organize.");
+      onNotice("Select at least one eligible meeting to organize.");
       return;
     }
     setBusy(true);
@@ -196,22 +200,37 @@ export function ProjectsView({
       const requests = chosen.map((item) => ({
         meetingId: item.meetingId,
         projectId:
-          item.proposedProjectId != null
-            ? fieldSet(item.proposedProjectId)
-            : fieldClear<number>(),
-        title: item.proposedTitle,
+          item.projectId != null
+            ? fieldSet(item.projectId)
+            : fieldKeep<number>(),
+        title: item.title,
         meetingType: item.meetingType || "General",
+        audience: item.audience || "Internal",
+        expectedRevision: item.placementRevision,
       }));
       const plan = await call<MovePreviewPlan>("org_preview", { requests });
       const ids = plan.items.filter((i) => !i.blockedReason).map((i) => i.meetingId);
-      await call("org_apply", {
+      if (ids.length === 0) {
+        onNotice("No selected meetings were eligible to move.");
+        return;
+      }
+      const res = await call<BatchMoveResult>("org_apply", {
         handleId: plan.handleId,
         selectedIds: ids,
         confirmedCrossDrive: false,
+        batch: true,
       });
+      const outcomes = Array.isArray(res?.outcomes) ? res.outcomes : [];
+      const applied = outcomes.filter((o) => o.status === "applied").length;
+      const skipped = outcomes.filter((o) => o.status === "skipped").length;
+      const failed = outcomes.filter((o) => o.status === "failed").length;
       setHistoricalOpen(false);
       await refresh();
-      onNotice(`Organized ${ids.length} meeting${ids.length === 1 ? "" : "s"}.`);
+      if (failed > 0 || skipped > 0) {
+        onNotice(`Organized ${applied} meeting(s); ${skipped} skipped, ${failed} failed.`);
+      } else {
+        onNotice(`Organized ${applied} meeting${applied === 1 ? "" : "s"}.`);
+      }
     } catch (err) {
       onNotice(String(err));
     } finally {
@@ -519,8 +538,28 @@ export function ProjectsView({
           <div className="modal card" style={{ maxWidth: 680, width: "100%", maxHeight: "80vh", overflow: "auto" }}>
             <h3>Organize Existing Meetings ({historicalItems.length})</h3>
             <p className="muted">
-              Review proposed folders before moving files. Unchecked meetings stay untouched.
+              Review proposed folders before moving files. All rows start unchecked; only checked eligible meetings will move.
             </p>
+            {historicalItems.length > 0 ? (
+              <div className="row" style={{ gap: 8, marginBottom: 8 }}>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => {
+                    const sel: Record<number, boolean> = {};
+                    for (const item of historicalItems) {
+                      if (item.eligible) sel[item.meetingId] = true;
+                    }
+                    setHistoricalSelected(sel);
+                  }}
+                >
+                  Select all eligible
+                </button>
+                <button type="button" className="ghost" onClick={() => setHistoricalSelected({})}>
+                  Clear selection
+                </button>
+              </div>
+            ) : null}
             {historicalItems.length === 0 ? (
               <p className="muted">All meetings are already organized in v1 layout.</p>
             ) : (
@@ -529,7 +568,7 @@ export function ProjectsView({
                   <label key={item.meetingId} className="item-row" style={{ alignItems: "flex-start", gap: 8 }}>
                     <input
                       type="checkbox"
-                      disabled={Boolean(item.blockedReason)}
+                      disabled={!item.eligible}
                       checked={Boolean(historicalSelected[item.meetingId])}
                       onChange={(e) =>
                         setHistoricalSelected((prev) => ({
@@ -539,17 +578,17 @@ export function ProjectsView({
                       }
                     />
                     <div style={{ fontSize: 13 }}>
-                      <strong>{item.proposedTitle}</strong>
-                      {item.proposedProjectName ? (
+                      <strong>{item.title}</strong>
+                      {item.projectName ? (
                         <span className="pill" style={{ marginLeft: 6 }}>
-                          {item.proposedProjectName}
+                          {item.projectName}
                         </span>
                       ) : null}
                       <div className="muted" style={{ fontSize: 12 }}>
-                        {item.currentPath} → {item.proposedPath}
+                        {item.currentFolder} → {item.proposedFolder}
                       </div>
-                      {item.blockedReason ? (
-                        <div style={{ color: "#dc2626", fontSize: 12 }}>{item.blockedReason}</div>
+                      {!item.eligible && item.skipReason ? (
+                        <div style={{ color: "#dc2626", fontSize: 12 }}>{item.skipReason}</div>
                       ) : null}
                     </div>
                   </label>
@@ -563,7 +602,10 @@ export function ProjectsView({
               <button
                 type="button"
                 className="primary"
-                disabled={busy || historicalItems.length === 0}
+                disabled={
+                  busy ||
+                  !historicalItems.some((item) => item.eligible && historicalSelected[item.meetingId])
+                }
                 onClick={() => void handleApplyHistorical()}
               >
                 Apply Selected Moves
