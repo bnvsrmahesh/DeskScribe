@@ -3,27 +3,26 @@ use anyhow::{Result, ensure};
 use meeting_assistant::{
     audio::Command,
     classification::{
-        AUTO_FILE_ELIGIBILITY, CALIBRATED_HYBRID_WEIGHTS, ClassificationDecision,
-        DEFAULT_RECOMMENDED_EMBEDDING_MODEL, LexicalSuggestionEngine, SuggestionProvider,
-        Thresholds, TranscriptChunk,
+        AutoFileConfig, CALIBRATED_HYBRID_WEIGHTS, CALIBRATED_NO_HISTORY_WEIGHTS,
+        ClassificationDecision, DEFAULT_RECOMMENDED_EMBEDDING_MODEL, LexicalSuggestionEngine,
+        SuggestionProvider, Thresholds, TranscriptChunk, is_auto_file_eligible,
     },
     control_lock,
     device_monitor::{self, DeviceMonitor},
     devices, embedding_models,
-    embeddings::{self, FastEmbedOnnxProvider, HybridSuggestionEngine},
+    embeddings::{self, EmbeddingProvider, FastEmbedOnnxProvider, HybridSuggestionEngine},
     library::{Library, atomic, render, valid_root},
     models,
     organization::{
         self, MeetingCoordinator, OrgChangeRequest, QuarantineResolution, StoredSuggestionProvider,
     },
     policy, project_jobs,
-    projects::{ProjectInput, ProjectRecord, RemoveResolution, SnapshotFilter},
+    projects::{ProjectInput, ProjectRecord, RemoveResolution, SnapshotFilter, StartOrgIntent},
     queue::{self, Runtime},
     retention,
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -147,12 +146,31 @@ impl SuggestionProvider for DesktopSuggestionEngine {
         let cfg = self.db.settings();
         let auto_opt_in = cfg["autoFileEnabled"] == true;
         if let Some(provider) = self.active_semantic_provider() {
-            let thresholds = Thresholds::calibrated_for_semantic(auto_opt_in);
-            let engine = HybridSuggestionEngine::new(
-                provider.as_ref(),
-                CALIBRATED_HYBRID_WEIGHTS,
-                HashMap::new(),
-            );
+            let desc = provider.descriptor();
+            let history = embeddings::load_project_historical_centroids(
+                &self.db,
+                &desc.cache_key(),
+                desc.dims,
+            )
+            .unwrap_or_default();
+            let use_history = !history.is_empty();
+            let weights = if use_history {
+                CALIBRATED_HYBRID_WEIGHTS
+            } else {
+                CALIBRATED_NO_HISTORY_WEIGHTS
+            };
+            let revision = embedding_models::find_spec(&desc.model_id)
+                .map(|s| s.revision)
+                .unwrap_or("");
+            let af_cfg = AutoFileConfig {
+                model_id: &desc.model_id,
+                revision,
+                algorithm_version: project_jobs::ALGO_VERSION,
+                weights,
+                use_history,
+            };
+            let thresholds = Thresholds::calibrated_for_config(&af_cfg, auto_opt_in);
+            let engine = HybridSuggestionEngine::new(provider.as_ref(), weights, history);
             engine.suggest(chunks, title_hint, projects, &thresholds)
         } else {
             let thresholds = Thresholds {
@@ -585,7 +603,14 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
                 rt.interrupt();
                 queue::release_warm_worker(&rt);
             }
-            record.start(db.inner().clone(), actual, action == "test")?;
+            let intent: StartOrgIntent = args
+                .get("orgIntent")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| policy::notice("Invalid starting organization settings."))?
+                .unwrap_or_default();
+            record.start_with_intent(db.inner().clone(), actual, action == "test", intent)?;
             if cfg["background"] != true {
                 rt.interrupt();
             }
@@ -761,7 +786,8 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             return Ok(serde_json::to_value(folders)?);
         }
         "meetings_filtered" => {
-            let filter: SnapshotFilter = serde_json::from_value(args).unwrap_or_default();
+            let filter: SnapshotFilter = serde_json::from_value(args)
+                .map_err(|_| policy::notice("Invalid meeting filter."))?;
             return Ok(Value::Array(db.list_filtered(&filter)?));
         }
         "set_meeting_locks" => {
@@ -771,18 +797,24 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             let audience = args.get("audience").and_then(Value::as_str).map(|s| {
                 meeting_assistant::project_schema::Audience::parse(s)
             });
-            db.set_manual_locks(id, project_id, title, meeting_type, audience)?;
+            let summary = db.set_manual_locks(id, project_id, title, meeting_type, audience)?;
+            return Ok(serde_json::to_value(summary)?);
         }
         "unlock_org_field" => {
             let field = args["field"].as_str().unwrap_or("");
             db.unlock_org_field(id, field)?;
         }
+        "set_confirmed_example" => {
+            let project_id = args.get("projectId").and_then(Value::as_i64);
+            db.set_confirmed_example(id, project_id)?;
+        }
+        "reset_learning" => {
+            let project_id = args.get("projectId").and_then(Value::as_i64);
+            let removed = db.reset_learning(project_id)?;
+            return Ok(json!({ "removed": removed }));
+        }
         "org_suggestions_list" => {
-            let filter = SnapshotFilter {
-                review_only: true,
-                ..Default::default()
-            };
-            return Ok(Value::Array(db.list_filtered(&filter)?));
+            return Ok(serde_json::to_value(db.list_org_suggestions()?)?);
         }
         "org_preview" => {
             let org = app.state::<Arc<OrgRuntime>>();
@@ -802,8 +834,17 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
                 .unwrap_or_default();
             let confirmed_cross_drive = args["confirmedCrossDrive"] == true;
             let now = chrono::Utc::now().timestamp();
-            if let Some(sel) = args.get("selectedIds").and_then(Value::as_array) {
-                let ids: Vec<i64> = sel.iter().filter_map(Value::as_i64).collect();
+            if let Some(raw_sel) = args.get("selectedIds") {
+                let arr = raw_sel
+                    .as_array()
+                    .ok_or_else(|| policy::notice("selectedIds must be an array of meeting IDs."))?;
+                let mut ids = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let mid = item
+                        .as_i64()
+                        .ok_or_else(|| policy::notice("selectedIds contains an invalid meeting ID."))?;
+                    ids.push(mid);
+                }
                 let cancel = AtomicBool::new(false);
                 let outcomes = organization::batch_apply_with_progress(
                     &db,
@@ -820,6 +861,10 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
                 )?;
                 return Ok(json!({ "outcomes": outcomes }));
             }
+            ensure!(
+                args["batch"] != true,
+                policy::notice("Batch apply requires an explicit selectedIds array.")
+            );
             let res = organization::apply(
                 &db,
                 &org.coordinator,
@@ -840,26 +885,7 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
         }
         "org_history" => {
             let limit = args["limit"].as_i64().unwrap_or(50).clamp(1, 200);
-            let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
-            let mut stmt = conn.prepare(
-                "SELECT id, meeting_id, action, confirmed_by, prev_meta_json, next_meta_json, created_at, undone_at
-                 FROM organization_history ORDER BY id DESC LIMIT ?1",
-            )?;
-            let rows: Vec<Value> = stmt
-                .query_map([limit], |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "meetingId": r.get::<_, i64>(1)?,
-                        "action": r.get::<_, String>(2)?,
-                        "confirmedBy": r.get::<_, String>(3)?,
-                        "prevMeta": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(Value::Null),
-                        "nextMeta": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
-                        "createdAt": r.get::<_, String>(6)?,
-                        "undoneAt": r.get::<_, Option<String>>(7)?,
-                    }))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            return Ok(Value::Array(rows));
+            return Ok(serde_json::to_value(db.list_org_history(limit)?)?);
         }
         "org_historical_preview" => {
             let org = app.state::<Arc<OrgRuntime>>();
@@ -867,25 +893,7 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             return Ok(serde_json::to_value(items)?);
         }
         "org_quarantine_list" => {
-            let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
-            let mut stmt = conn.prepare(
-                "SELECT operation_id, meeting_id, phase, root, old_relative_path, new_relative_path, created_at
-                 FROM movement_journal WHERE phase IN ('planned', 'moved', 'quarantined') ORDER BY created_at DESC",
-            )?;
-            let rows: Vec<Value> = stmt
-                .query_map([], |r| {
-                    Ok(json!({
-                        "operationId": r.get::<_, String>(0)?,
-                        "meetingId": r.get::<_, i64>(1)?,
-                        "phase": r.get::<_, String>(2)?,
-                        "root": r.get::<_, String>(3)?,
-                        "oldRelativePath": r.get::<_, String>(4)?,
-                        "newRelativePath": r.get::<_, String>(5)?,
-                        "createdAt": r.get::<_, String>(6)?,
-                    }))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            return Ok(Value::Array(rows));
+            return Ok(serde_json::to_value(db.list_org_quarantine()?)?);
         }
         "org_quarantine_resolve" => {
             let resolution = match args["action"].as_str().unwrap_or("") {
@@ -915,10 +923,33 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
             let ort_ok = locate_ort_dll().is_some();
             let active_dl = org.embed_transfer.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let reindex = org.reindex_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let active_model_id = cfg["embeddingModel"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(DEFAULT_RECOMMENDED_EMBEDDING_MODEL);
+            let mut active_auto_eligible = false;
             let list: Vec<Value> = embedding_models::CATALOG
                 .iter()
                 .map(|spec| {
                     let installed = embedding_models::is_model_installed(&db.home, spec).unwrap_or(false);
+                    let eligible_no_hist = is_auto_file_eligible(&AutoFileConfig {
+                        model_id: spec.id,
+                        revision: spec.revision,
+                        algorithm_version: project_jobs::ALGO_VERSION,
+                        weights: CALIBRATED_NO_HISTORY_WEIGHTS,
+                        use_history: false,
+                    });
+                    let eligible_hist = is_auto_file_eligible(&AutoFileConfig {
+                        model_id: spec.id,
+                        revision: spec.revision,
+                        algorithm_version: project_jobs::ALGO_VERSION,
+                        weights: CALIBRATED_HYBRID_WEIGHTS,
+                        use_history: true,
+                    });
+                    let model_auto_eligible = installed && (eligible_no_hist || eligible_hist);
+                    if spec.id == active_model_id && model_auto_eligible {
+                        active_auto_eligible = true;
+                    }
                     json!({
                         "id": spec.id,
                         "name": spec.name,
@@ -932,17 +963,34 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
                         "useCase": spec.use_case,
                         "installed": installed,
                         "recommended": spec.id == DEFAULT_RECOMMENDED_EMBEDDING_MODEL,
+                        "autoFileEligible": model_auto_eligible,
                     })
                 })
                 .collect();
             return Ok(json!({
                 "models": list,
                 "recommendedModel": DEFAULT_RECOMMENDED_EMBEDDING_MODEL,
-                "autoFileEligible": AUTO_FILE_ELIGIBILITY,
+                "autoFileEligible": active_auto_eligible,
                 "ortAvailable": ort_ok,
                 "downloading": active_dl,
                 "reindex": reindex,
             }));
+        }
+        "embedding_model_import" => {
+            let source_path = if let Some(p) = args["sourcePath"].as_str().filter(|s| !s.trim().is_empty()) {
+                PathBuf::from(p)
+            } else {
+                match rfd::FileDialog::new()
+                    .set_title("Select local embedding model folder (containing model.onnx and tokenizer.json)")
+                    .pick_folder()
+                {
+                    Some(p) => p,
+                    None => return Ok(Value::Null),
+                }
+            };
+            let imported = embedding_models::import_local_gemma(&db.home, &source_path)?;
+            db.bump();
+            return Ok(json!({ "importedPath": imported.to_string_lossy() }));
         }
         "embedding_model_download" => {
             let org = app.state::<Arc<OrgRuntime>>();
@@ -1248,14 +1296,15 @@ fn main() {
                 }
             });
             let org_shutdown_worker = org_shutdown.clone();
+            let org_coord_worker = app.state::<Arc<OrgRuntime>>().coordinator.clone();
             let engine = Arc::new(DesktopSuggestionEngine::new(org_db.clone()));
             std::thread::spawn(move || {
                 project_jobs::run_org_worker_loop(
                     org_db,
+                    org_coord_worker,
                     engine,
                     org_preempt,
                     org_shutdown_worker,
-                    "desktop-hybrid".to_string(),
                     project_jobs::ALGO_VERSION.to_string(),
                     Thresholds::default(),
                 );

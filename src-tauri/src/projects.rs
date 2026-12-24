@@ -168,7 +168,7 @@ pub struct MeetingOrgSummary {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct SnapshotFilter {
     pub query: String,
     pub project_id: Option<i64>,
@@ -180,6 +180,57 @@ pub struct SnapshotFilter {
     pub audience: Option<Audience>,
     pub include_archived: bool,
     pub sort: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgSuggestionItem {
+    pub meeting_id: i64,
+    pub title: String,
+    pub created_at: String,
+    pub folder: String,
+    pub current_project_id: Option<i64>,
+    pub current_project_name: Option<String>,
+    pub suggested_project_id: Option<i64>,
+    pub suggested_project_name: Option<String>,
+    pub competing_project_id: Option<i64>,
+    pub competing_project_name: Option<String>,
+    pub suggested_type: String,
+    pub suggested_title: String,
+    pub suggested_audience: Audience,
+    pub confidence: f64,
+    pub state: String,
+    pub conflict_detected: bool,
+    pub reason_codes: Vec<String>,
+    pub evidence: serde_json::Value,
+    pub candidates: serde_json::Value,
+    pub confirmed_example: bool,
+    pub org: MeetingOrgSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgHistoryRow {
+    pub id: i64,
+    pub meeting_id: i64,
+    pub action: String,
+    pub confirmed_by: String,
+    pub prev_meta: serde_json::Value,
+    pub next_meta: serde_json::Value,
+    pub created_at: String,
+    pub undone_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuarantineRow {
+    pub operation_id: String,
+    pub meeting_id: i64,
+    pub phase: String,
+    pub root: String,
+    pub old_relative_path: String,
+    pub new_relative_path: String,
+    pub created_at: String,
 }
 
 fn is_reserved_stem(key: &str) -> bool {

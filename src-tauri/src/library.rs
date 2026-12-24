@@ -449,6 +449,211 @@ impl Library {
         self.bump();
         Ok(())
     }
+    pub fn set_confirmed_example(&self, meeting_id: i64, project_id: Option<i64>) -> Result<()> {
+        use rusqlite::{OptionalExtension, TransactionBehavior};
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(pid) = project_id {
+            let version_id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM versions WHERE meeting = ?1 ORDER BY id DESC LIMIT 1",
+                    [meeting_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let now = chrono::Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT INTO confirmed_examples(meeting_id, project_id, transcript_version_id, confirmed_at)
+                 VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(meeting_id) DO UPDATE SET project_id = excluded.project_id, transcript_version_id = excluded.transcript_version_id, confirmed_at = excluded.confirmed_at",
+                params![meeting_id, pid, version_id, now],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM confirmed_examples WHERE meeting_id = ?1",
+                [meeting_id],
+            )?;
+        }
+        tx.commit()?;
+        self.bump();
+        Ok(())
+    }
+    pub fn reset_learning(&self, project_id: Option<i64>) -> Result<usize> {
+        let db = self.connection()?;
+        let removed = if let Some(pid) = project_id {
+            db.execute("DELETE FROM confirmed_examples WHERE project_id = ?1", [pid])?
+        } else {
+            db.execute("DELETE FROM confirmed_examples", [])?
+        };
+        self.bump();
+        Ok(removed)
+    }
+    pub fn list_org_history(&self, limit: i64) -> Result<Vec<crate::projects::OrgHistoryRow>> {
+        let db = self.connection()?;
+        let mut stmt = db.prepare(
+            "SELECT id, meeting_id, op_type AS action, confirmed_by, prev_meta_json, next_meta_json, created_at, undone_at
+             FROM organization_history ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([limit.clamp(1, 200)], |r| {
+                let prev_raw: String = r.get(4)?;
+                let next_raw: String = r.get(5)?;
+                Ok(crate::projects::OrgHistoryRow {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    action: r.get(2)?,
+                    confirmed_by: r.get(3)?,
+                    prev_meta: serde_json::from_str(&prev_raw).unwrap_or(Value::Null),
+                    next_meta: serde_json::from_str(&next_raw).unwrap_or(Value::Null),
+                    created_at: r.get(6)?,
+                    undone_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+    pub fn list_org_quarantine(&self) -> Result<Vec<crate::projects::QuarantineRow>> {
+        let db = self.connection()?;
+        let mut stmt = db.prepare(
+            "SELECT operation_id, meeting_id, phase, root, old_relative_path, new_relative_path, created_at
+             FROM movement_journal WHERE phase IN ('prepared', 'moved', 'quarantined') ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(crate::projects::QuarantineRow {
+                    operation_id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    phase: r.get(2)?,
+                    root: r.get(3)?,
+                    old_relative_path: r.get(4)?,
+                    new_relative_path: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+    pub fn list_org_suggestions(&self) -> Result<Vec<crate::projects::OrgSuggestionItem>> {
+        let db = self.connection()?;
+        let mut stmt = db.prepare(
+            "SELECT m.id, m.title, m.started, m.folder,
+                    mo.primary_project_id, cp.name, mo.assignment_source,
+                    mo.project_locked, mo.title_locked, mo.meeting_type, mo.type_locked,
+                    mo.audience, mo.audience_locked, mo.organization_state,
+                    mo.layout_version, mo.placement_revision,
+                    cr.candidates_json, cr.suggested_title, cr.suggested_type, cr.suggested_audience,
+                    cr.evidence_json, cr.outcome,
+                    EXISTS(SELECT 1 FROM confirmed_examples ce WHERE ce.meeting_id = m.id)
+             FROM meetings m
+             JOIN meeting_organization mo ON mo.meeting_id = m.id
+             LEFT JOIN projects cp ON cp.id = mo.primary_project_id
+             LEFT JOIN classification_results cr ON cr.meeting_id = m.id
+             WHERE mo.organization_state IN ('needs_review', 'proposed', 'deferred', 'failed')
+             ORDER BY m.started DESC, m.id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let meeting_id: i64 = r.get(0)?;
+                let title: String = r.get(1)?;
+                let created_at: String = r.get(2)?;
+                let folder: String = r.get(3)?;
+                let current_project_id: Option<i64> = r.get(4)?;
+                let current_project_name: Option<String> = r.get(5)?;
+                let assignment_source: String = r.get(6)?;
+                let project_locked: i64 = r.get(7)?;
+                let title_locked: i64 = r.get(8)?;
+                let meeting_type: String = r.get(9)?;
+                let type_locked: i64 = r.get(10)?;
+                let audience_str: String = r.get(11)?;
+                let audience_locked: i64 = r.get(12)?;
+                let organization_state: String = r.get(13)?;
+                let layout_version: i64 = r.get(14)?;
+                let placement_revision: i64 = r.get(15)?;
+                let candidates_raw: Option<String> = r.get(16)?;
+                let suggested_title: String = r.get::<_, Option<String>>(17)?.unwrap_or_default();
+                let suggested_type: String = r.get::<_, Option<String>>(18)?.unwrap_or_default();
+                let suggested_aud_raw: Option<String> = r.get(19)?;
+                let evidence_raw: Option<String> = r.get(20)?;
+                let _outcome: Option<String> = r.get(21)?;
+                let confirmed_example: i64 = r.get(22)?;
+
+                let candidates: Value = candidates_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_else(|| json!([]));
+                let evidence: Value = evidence_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_else(|| json!({}));
+                let cand_arr = candidates.as_array();
+                let top = cand_arr.and_then(|a| a.first());
+                let second = cand_arr.and_then(|a| a.get(1));
+                let suggested_project_id = top.and_then(|c| c.get("projectId").and_then(Value::as_i64));
+                let suggested_project_name = top
+                    .and_then(|c| c.get("projectName").and_then(Value::as_str))
+                    .map(str::to_string);
+                let confidence = top
+                    .and_then(|c| c.get("combined").and_then(Value::as_f64))
+                    .unwrap_or(0.0);
+                let competing_project_id = second.and_then(|c| c.get("projectId").and_then(Value::as_i64));
+                let competing_project_name = second
+                    .and_then(|c| c.get("projectName").and_then(Value::as_str))
+                    .map(str::to_string);
+                let conflict_detected = evidence
+                    .get("conflictDetected")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let reason_codes: Vec<String> = evidence
+                    .get("reasonCodes")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+
+                let org = MeetingOrgSummary {
+                    meeting_id,
+                    primary_project_id: current_project_id,
+                    primary_project_name: current_project_name.clone(),
+                    assignment_source,
+                    project_locked: project_locked != 0,
+                    title_locked: title_locked != 0,
+                    meeting_type,
+                    type_locked: type_locked != 0,
+                    audience: crate::project_schema::Audience::parse(&audience_str),
+                    audience_locked: audience_locked != 0,
+                    organization_state: organization_state.clone(),
+                    layout_version,
+                    placement_revision,
+                };
+                Ok(crate::projects::OrgSuggestionItem {
+                    meeting_id,
+                    title,
+                    created_at,
+                    folder,
+                    current_project_id,
+                    current_project_name,
+                    suggested_project_id,
+                    suggested_project_name,
+                    competing_project_id,
+                    competing_project_name,
+                    suggested_type,
+                    suggested_title,
+                    suggested_audience: suggested_aud_raw
+                        .as_deref()
+                        .map(crate::project_schema::Audience::parse)
+                        .unwrap_or(crate::project_schema::Audience::Unknown),
+                    confidence,
+                    state: organization_state,
+                    conflict_detected,
+                    reason_codes,
+                    evidence,
+                    candidates,
+                    confirmed_example: confirmed_example != 0,
+                    org,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
     pub fn dir(&self, id: i64) -> Result<PathBuf> {
         let (root, folder, layout_version): (String, String, i64) = self.connection()?.query_row(
             "SELECT m.root, m.folder, COALESCE(o.layout_version, 0)
@@ -910,18 +1115,16 @@ impl Library {
         )?;
         if has_speech == 1 {
             let settings = self.settings();
-            let model_key = settings["embeddingModel"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("lexical-only");
+            let model_key = crate::project_jobs::effective_model_key(&settings);
             if let Some(input_key) = crate::project_jobs::compute_meeting_input_key(
                 &tx,
                 id,
                 &settings,
-                model_key,
+                &model_key,
                 crate::project_jobs::ALGO_VERSION,
             )? {
-                let now_iso = chrono::Utc::now().to_rfc3339();
+                let now_iso = chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
                 crate::project_jobs::enqueue_org_job_tx(&tx, id, "classify", &input_key, &now_iso)?;
             }
         }

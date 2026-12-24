@@ -524,6 +524,71 @@ pub fn load_meeting_vectors(
     Ok(out)
 }
 
+/// Computes L2-normalized per-project historical centroids from user-confirmed examples
+/// (`confirmed_examples` joined with `meeting_vectors` for the active model cache key).
+pub fn load_project_historical_centroids(
+    db: &Library,
+    cache_key: &str,
+    expected_dims: usize,
+) -> Result<HashMap<i64, Vec<f32>>> {
+    let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
+    let mut stmt = conn.prepare(
+        "SELECT ce.project_id, ce.meeting_id, mv.vec
+         FROM confirmed_examples ce
+         JOIN meeting_vectors mv
+           ON mv.meeting_id = ce.meeting_id
+          AND mv.version_id = ce.transcript_version_id
+          AND mv.model_key = ?1
+         ORDER BY ce.project_id ASC, ce.meeting_id ASC, mv.section_idx ASC",
+    )?;
+    let rows = stmt.query_map([cache_key], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+        ))
+    })?;
+
+    let mut per_meeting: HashMap<(i64, i64), Vec<Vec<f32>>> = HashMap::new();
+    for row in rows {
+        let (project_id, meeting_id, blob) = row?;
+        if let Ok(vec) = decode_f32_le(&blob, expected_dims) {
+            per_meeting.entry((project_id, meeting_id)).or_default().push(vec);
+        }
+    }
+
+    let mut per_project: HashMap<i64, Vec<Vec<f32>>> = HashMap::new();
+    for ((project_id, _meeting_id), section_vecs) in per_meeting {
+        let mut avg = vec![0.0f64; expected_dims];
+        for v in &section_vecs {
+            for (i, &val) in v.iter().enumerate() {
+                avg[i] += val as f64;
+            }
+        }
+        let inv = 1.0 / (section_vecs.len() as f64);
+        let raw: Vec<f32> = avg.into_iter().map(|s| (s * inv) as f32).collect();
+        if let Ok(norm) = validate_and_normalize_vector(raw, expected_dims) {
+            per_project.entry(project_id).or_default().push(norm);
+        }
+    }
+
+    let mut centroids = HashMap::new();
+    for (project_id, meeting_vecs) in per_project {
+        let mut avg = vec![0.0f64; expected_dims];
+        for v in &meeting_vecs {
+            for (i, &val) in v.iter().enumerate() {
+                avg[i] += val as f64;
+            }
+        }
+        let inv = 1.0 / (meeting_vecs.len() as f64);
+        let raw: Vec<f32> = avg.into_iter().map(|s| (s * inv) as f32).collect();
+        if let Ok(norm) = validate_and_normalize_vector(raw, expected_dims) {
+            centroids.insert(project_id, norm);
+        }
+    }
+    Ok(centroids)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReindexReport {

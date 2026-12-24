@@ -1508,6 +1508,80 @@ pub fn undo(
     })
 }
 
+/// Consumes meetings in `ready_to_move` state (e.g., after eligible automatic classification or
+/// restart recovery) and executes journaled physical folder moves protected by `MeetingCoordinator`.
+pub fn process_ready_to_move(
+    db: &Library,
+    coord: &MeetingCoordinator,
+    now_epoch: i64,
+) -> Result<usize> {
+    let candidates: Vec<(i64, Option<i64>, String, String, String)> = {
+        let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT mo.meeting_id, mo.primary_project_id, mo.meeting_type, mo.audience, m.title
+             FROM meeting_organization mo
+             JOIN meetings m ON m.id = mo.meeting_id
+             WHERE mo.organization_state = 'ready_to_move'
+               AND m.state IN ('ready', 'archived')
+               AND NOT EXISTS (
+                   SELECT 1 FROM movement_journal mj
+                   WHERE mj.meeting_id = mo.meeting_id
+                     AND mj.phase IN ('prepared', 'moved', 'quarantined')
+               )
+             ORDER BY mo.updated_at ASC, mo.meeting_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+
+    let mut moved_count = 0usize;
+    for (meeting_id, primary_project_id, meeting_type, audience_str, title) in candidates {
+        if coord.is_playing(meeting_id) {
+            continue;
+        }
+        let req = OrgChangeRequest {
+            meeting_id,
+            project_id: match primary_project_id {
+                Some(pid) => FieldPatch::set(pid),
+                None => FieldPatch::Keep,
+            },
+            meeting_type: if meeting_type.trim().is_empty() {
+                None
+            } else {
+                Some(meeting_type)
+            },
+            audience: Some(Audience::parse(&audience_str)),
+            title: if title.trim().is_empty() {
+                None
+            } else {
+                Some(title)
+            },
+            ..Default::default()
+        };
+        let Ok(plan) = preview(db, coord, &[req], now_epoch) else {
+            continue;
+        };
+        if plan.items.first().map(|i| i.cross_drive).unwrap_or(false) {
+            // Never auto-move across drives without explicit user confirmation.
+            continue;
+        }
+        if let Ok(res) = apply(db, coord, &plan.handle_id, &[], false, "auto", now_epoch) {
+            if res.outcomes.first().map(|o| o.status.as_str()) == Some("applied") {
+                moved_count += 1;
+            }
+        }
+    }
+    Ok(moved_count)
+}
+
 pub fn reconcile_startup(db: &Library) -> Result<ReconcileReport> {
     let rows: Vec<(String, i64, String, String, String, String, String)> = {
         let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;

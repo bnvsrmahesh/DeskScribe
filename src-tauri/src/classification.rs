@@ -72,25 +72,58 @@ pub struct Thresholds {
     pub allow_auto_file: bool,
 }
 
-/// Empirically verified on the 540-transcript (264 held-out) offline ONNX benchmark
-/// (`multilingual-e5-small`: 100.0% auto precision, 86.1% coverage, 186 auto decisions, 0 safety violations).
-/// Automatic filing remains strictly opt-in (`allow_auto_file: false` by default) and requires a
-/// verified local semantic embedding model (`lexical-only` always stays in Suggestion Mode).
-pub const AUTO_FILE_ELIGIBILITY: bool = true;
 pub const DEFAULT_RECOMMENDED_EMBEDDING_MODEL: &str = "multilingual-e5-small";
 pub const CALIBRATED_HYBRID_WEIGHTS: [f64; 3] = [0.40, 0.35, 0.25];
+pub const CALIBRATED_NO_HISTORY_WEIGHTS: [f64; 3] = [0.50, 0.50, 0.00];
+
+/// Exact model + configuration descriptor checked before automatic filing can be unlocked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoFileConfig<'a> {
+    pub model_id: &'a str,
+    pub revision: &'a str,
+    pub algorithm_version: &'a str,
+    pub weights: [f64; 3],
+    pub use_history: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VerifiedAutoFileEntry {
+    model_id: &'static str,
+    revision: &'static str,
+    algorithm_version: &'static str,
+    weights: [f64; 3],
+    use_history: bool,
+}
+
+/// Verified configurations that passed the duplicate-free, series-separated, hour-long
+/// offline CPU ONNX benchmark gate (>=98% precision, >=50% coverage, >=100 held-out
+/// auto decisions, 0 safety violations). Populated ONLY from observed clean-benchmark runs.
+const VERIFIED_AUTO_FILE_CONFIGS: &[VerifiedAutoFileEntry] = &[];
+
+pub fn is_auto_file_eligible(cfg: &AutoFileConfig<'_>) -> bool {
+    VERIFIED_AUTO_FILE_CONFIGS.iter().any(|entry| {
+        entry.model_id == cfg.model_id
+            && entry.revision == cfg.revision
+            && entry.algorithm_version == cfg.algorithm_version
+            && entry.use_history == cfg.use_history
+            && (entry.weights[0] - cfg.weights[0]).abs() < 1e-6
+            && (entry.weights[1] - cfg.weights[1]).abs() < 1e-6
+            && (entry.weights[2] - cfg.weights[2]).abs() < 1e-6
+    })
+}
 
 impl Thresholds {
-    /// Calibrated thresholds frozen from the dev split for verified hybrid semantic models.
-    /// `allow_auto_file` is enabled ONLY when the user explicitly opts in AND a semantic model is active.
-    pub fn calibrated_for_semantic(user_opted_in_auto_file: bool) -> Self {
+    /// Calibrated thresholds for verified hybrid semantic models.
+    /// `allow_auto_file` is enabled ONLY when the user explicitly opts in AND the active
+    /// model/revision/algorithm/weights/history configuration is verified eligible.
+    pub fn calibrated_for_config(cfg: &AutoFileConfig<'_>, user_opted_in_auto_file: bool) -> Self {
         Self {
             needs_review_min: 0.30,
             proposed_min: 0.48,
             auto_file_min: 0.68,
             auto_file_margin: 0.12,
             min_margin: 0.10,
-            allow_auto_file: AUTO_FILE_ELIGIBILITY && user_opted_in_auto_file,
+            allow_auto_file: user_opted_in_auto_file && is_auto_file_eligible(cfg),
         }
     }
 }

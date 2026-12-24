@@ -17,6 +17,21 @@ pub const ORG_JOB_LEASE_SECS: i64 = 60;
 pub const PREPROC_VERSION: &str = "preproc-v1";
 pub const ALGO_VERSION: &str = "algo-v1";
 
+/// Single canonical model key used by both `Library::publish` enqueue and the background
+/// classification worker so the 11-part `input_key` never mismatches on first run.
+pub fn effective_model_key(settings: &Value) -> String {
+    if settings["semanticEnabled"] == true {
+        if let Some(id) = settings["embeddingModel"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return id.to_string();
+        }
+    }
+    "lexical-only".to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrgJobInputKeyComponents {
@@ -599,10 +614,10 @@ fn run_one_org_job_with_heartbeat(
 
 pub fn run_org_worker_loop(
     db: Arc<Library>,
+    coord: Arc<crate::organization::MeetingCoordinator>,
     provider: Arc<dyn SuggestionProvider>,
     preempt: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
-    model_key: String,
     algo_ver: String,
     thresholds: Thresholds,
 ) {
@@ -612,7 +627,8 @@ pub fn run_org_worker_loop(
             continue;
         }
         let now = Utc::now().timestamp();
-        match run_one_org_job_with_heartbeat(
+        let model_key = effective_model_key(&db.settings());
+        let stepped = match run_one_org_job_with_heartbeat(
             &db,
             Some(db.clone()),
             provider.as_ref(),
@@ -622,8 +638,17 @@ pub fn run_org_worker_loop(
             &preempt,
             now,
         ) {
-            Ok(JobStepOutcome::Completed | JobStepOutcome::DiscardedStale) => {}
-            _ => std::thread::sleep(Duration::from_millis(250)),
+            Ok(JobStepOutcome::Completed | JobStepOutcome::DiscardedStale) => true,
+            _ => false,
+        };
+        let moved = if !preempt.load(Ordering::Acquire) {
+            crate::organization::process_ready_to_move(&db, &coord, Utc::now().timestamp())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if !stepped && moved == 0 {
+            std::thread::sleep(Duration::from_millis(250));
         }
     }
 }
