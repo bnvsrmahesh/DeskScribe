@@ -1,9 +1,12 @@
 pub mod audio;
+pub mod classification;
 pub mod device_monitor;
 pub mod devices;
 pub mod jobs;
 pub mod library;
+pub mod meeting_paths;
 pub mod models;
+pub mod naming;
 pub mod policy;
 pub mod preprocess;
 pub mod profiles;

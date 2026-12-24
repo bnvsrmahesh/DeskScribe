@@ -1463,3 +1463,91 @@ fn project_crud_summary_stats_remove_and_intent_end_to_end() {
     assert_eq!(atlas_after.secondary_link_count, 1);
     assert_eq!(atlas_after.confirmed_example_count, 1);
 }
+
+#[test]
+fn versioned_paths_support_layout_v0_and_v1_reject_escapes_and_resolve_folders() {
+    use meeting_assistant::project_schema::Audience;
+    use meeting_assistant::projects::{IntentMode, ProjectInput, StartOrgIntent};
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = Library::open(temp.path().into()).unwrap();
+    let phoenix = db
+        .save_project(&ProjectInput {
+            id: None,
+            name: "Phoenix".into(),
+            description: String::new(),
+            client: String::new(),
+            code: "PHX".into(),
+            color: String::new(),
+            default_audience: Audience::External,
+            terms: vec![],
+        })
+        .unwrap();
+
+    // 1. layout_version = 0 continues to resolve cleanly.
+    let now = chrono::Local::now().fixed_offset();
+    let m0 = db
+        .reserve_with_intent(
+            now,
+            &StartOrgIntent {
+                mode: IntentMode::ExplicitProject,
+                project_id: Some(phoenix.id),
+                title: None,
+            },
+        )
+        .unwrap();
+    let dir0 = db.dir(m0).unwrap();
+    assert!(dir0.exists());
+
+    // 2. layout_version = 1 resolves verified folder & rejects metadata id mismatch or escape.
+    let v1_parent = db.root().join(&phoenix.folder_key);
+    let v1_dir = v1_parent.join("Standup_External_2026-12-24");
+    std::fs::create_dir_all(&v1_dir).unwrap();
+    std::fs::write(
+        v1_dir.join("Metadata.json"),
+        serde_json::to_vec(&serde_json::json!({ "id": m0 })).unwrap(),
+    )
+    .unwrap();
+    {
+        let conn = db.db.lock().unwrap();
+        conn.execute(
+            "UPDATE meetings SET folder = ?1 WHERE id = ?2",
+            rusqlite::params!["Phoenix/Standup_External_2026-12-24", m0],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE meeting_organization SET layout_version = 1 WHERE meeting_id = ?1",
+            [m0],
+        )
+        .unwrap();
+    }
+    assert_eq!(db.dir(m0).unwrap(), v1_dir);
+
+    // Metadata id mismatch must be rejected.
+    std::fs::write(
+        v1_dir.join("Metadata.json"),
+        serde_json::to_vec(&serde_json::json!({ "id": 99999 })).unwrap(),
+    )
+    .unwrap();
+    assert!(db.dir(m0).is_err());
+
+    // Restore valid Metadata.json and verify today_folders & open_project_folders.
+    std::fs::write(
+        v1_dir.join("Metadata.json"),
+        serde_json::to_vec(&serde_json::json!({ "id": m0 })).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(db.today_folders().unwrap(), vec![v1_parent.clone()]);
+    assert_eq!(db.open_project_folders(phoenix.id).unwrap(), vec![v1_parent]);
+
+    // Path traversal in DB folder column must be rejected.
+    {
+        let conn = db.db.lock().unwrap();
+        conn.execute(
+            "UPDATE meetings SET folder = '../escape' WHERE id = ?1",
+            [m0],
+        )
+        .unwrap();
+    }
+    assert!(db.dir(m0).is_err());
+}

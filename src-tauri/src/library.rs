@@ -450,41 +450,119 @@ impl Library {
         Ok(())
     }
     pub fn dir(&self, id: i64) -> Result<PathBuf> {
-        let (root, folder): (String, String) = self.connection()?.query_row(
-            "SELECT root,folder FROM meetings WHERE id=?",
+        let (root, folder, layout_version): (String, String, i64) = self.connection()?.query_row(
+            "SELECT m.root, m.folder, COALESCE(o.layout_version, 0)
+             FROM meetings m
+             LEFT JOIN meeting_organization o ON o.meeting_id = m.id
+             WHERE m.id = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let path = PathBuf::from(root);
         let base = valid_root(&path)?;
-        ensure!(
-            folder.split('/').count() == 2
-                && folder
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '/' || c == '-')
-        );
-        // SQLite stores a portable date/time key. Explorer expects native components.
-        let (date, time) = folder
-            .split_once('/')
-            .ok_or_else(|| notice("Invalid meeting folder."))?;
-        ensure!(!date.is_empty() && !time.is_empty());
-        let dir = path.join(date).join(time);
-        ensure!(dir.canonicalize()?.parent().and_then(Path::parent) == Some(base.as_path()));
-        for name in [
-            "Audio.wav",
-            "Audio.wav.partial",
-            "Transcript.json",
-            "Transcript.txt",
-            "Metadata.json",
-            "Transcript.json.partial",
-            "Transcript.txt.partial",
-            "Metadata.json.partial",
-        ] {
-            if let Ok(metadata) = dir.join(name).symlink_metadata() {
-                ensure!(!metadata.file_type().is_symlink() && metadata.is_file())
+        match layout_version {
+            0 => {
+                ensure!(
+                    folder.split('/').count() == 2
+                        && folder
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || c == '/' || c == '-')
+                );
+                // SQLite stores a portable date/time key. Explorer expects native components.
+                let (date, time) = folder
+                    .split_once('/')
+                    .ok_or_else(|| notice("Invalid meeting folder."))?;
+                ensure!(!date.is_empty() && !time.is_empty());
+                let dir = path.join(date).join(time);
+                ensure!(dir.canonicalize()?.parent().and_then(Path::parent) == Some(base.as_path()));
+                for name in crate::meeting_paths::MANAGED_MEETING_FILES {
+                    if let Ok(metadata) = dir.join(name).symlink_metadata() {
+                        ensure!(!metadata.file_type().is_symlink() && metadata.is_file())
+                    }
+                }
+                Ok(dir)
+            }
+            1 => {
+                let (first, second) = crate::meeting_paths::validate_v1_folder_key(&folder)?;
+                let dir = path.join(first).join(second);
+                crate::meeting_paths::verify_no_reparse_or_escape(&path, &dir)?;
+                let manifest = dir.join("Metadata.json");
+                if manifest.try_exists()? {
+                    let meta: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+                    ensure!(meta["id"] == id, notice("Invalid meeting metadata."));
+                }
+                Ok(dir)
+            }
+            _ => anyhow::bail!(notice("Unsupported meeting layout version.")),
+        }
+    }
+    pub fn today_folders(&self) -> Result<Vec<PathBuf>> {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let ids: Vec<i64> = {
+            let db = self.connection()?;
+            let mut stmt = db.prepare(
+                "SELECT id FROM meetings
+                 WHERE substr(started, 1, 10) = ?1 AND state != 'deleting'
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map([today], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for id in ids {
+            if let Ok(dir) = self.dir(id) {
+                if let Some(parent) = dir.parent() {
+                    if parent.try_exists().unwrap_or(false) {
+                        seen.insert(parent.to_path_buf());
+                    }
+                }
             }
         }
-        Ok(dir)
+        Ok(seen.into_iter().collect())
+    }
+    pub fn open_project_folders(&self, project_id: i64) -> Result<Vec<PathBuf>> {
+        use rusqlite::OptionalExtension;
+        let (folder_key, roots): (String, Vec<String>) = {
+            let db = self.connection()?;
+            let folder_key: String = db
+                .query_row(
+                    "SELECT folder_key FROM projects WHERE id = ?1",
+                    [project_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow::anyhow!("Project not found."))?;
+            let mut stmt = db.prepare(
+                "SELECT DISTINCT m.root
+                 FROM meeting_organization mo
+                 JOIN meetings m ON m.id = mo.meeting_id
+                 WHERE mo.primary_project_id = ?1 AND m.state != 'deleting'
+                 ORDER BY m.root ASC",
+            )?;
+            let rows = stmt.query_map([project_id], |r| r.get(0))?;
+            (folder_key, rows.collect::<rusqlite::Result<_>>()?)
+        };
+        let mut out = std::collections::BTreeSet::new();
+        for root in roots {
+            let root_path = PathBuf::from(&root);
+            if valid_root(&root_path).is_err() {
+                continue;
+            }
+            let candidate = root_path.join(&folder_key);
+            if let Ok(meta) = candidate.symlink_metadata() {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        if (meta.file_attributes() & 0x0400) != 0 {
+                            continue;
+                        }
+                    }
+                    out.insert(candidate);
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
     }
     pub fn finish(&self, id: i64, duration: u64, auto: bool) -> Result<()> {
         let file = self.dir(id)?.join("Metadata.json");
