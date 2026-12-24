@@ -2,6 +2,8 @@ pub mod audio;
 pub mod classification;
 pub mod device_monitor;
 pub mod devices;
+pub mod embedding_models;
+pub mod embeddings;
 pub mod jobs;
 pub mod library;
 pub mod meeting_paths;

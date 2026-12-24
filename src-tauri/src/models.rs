@@ -156,15 +156,8 @@ pub fn verify(path: &Path, m: &Model) -> Result<bool> {
     std::io::copy(&mut File::open(path)?, &mut sha)?;
     Ok(format!("{:x}", sha.finalize()) == m.hash)
 }
-pub fn download(dir: &Path, m: Model) -> Result<()> {
-    let path = dir.join(m.file());
-    let part = path.with_extension("partial");
-    ensure!(!part.is_symlink() && !path.is_symlink());
-    if path.exists() && verify(&path, &m)? {
-        return Ok(());
-    }
-    let url = m.url();
-    let client = reqwest::blocking::Client::builder()
+pub fn hf_https_client() -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(3600))
         .connect_timeout(Duration::from_secs(25))
@@ -181,7 +174,18 @@ pub fn download(dir: &Path, m: Model) -> Result<()> {
                 a.stop()
             }
         }))
-        .build()?;
+        .build()?)
+}
+
+pub fn download(dir: &Path, m: Model) -> Result<()> {
+    let path = dir.join(m.file());
+    let part = path.with_extension("partial");
+    ensure!(!part.is_symlink() && !path.is_symlink());
+    if path.exists() && verify(&path, &m)? {
+        return Ok(());
+    }
+    let url = m.url();
+    let client = hf_https_client()?;
     let mut n = part.metadata().map(|s| s.len()).unwrap_or(0);
     if n >= m.size {
         n = 0
