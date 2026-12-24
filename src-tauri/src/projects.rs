@@ -306,12 +306,17 @@ pub fn deduplicate_terms(terms: &[ProjectTermInput]) -> Vec<(TermKind, String, S
 /// Returns ONLY `vocabulary` and `alias` terms for Whisper prompt biasing.
 /// Never returns `transcription_variant`, `exclusion`, or other lexical-only terms.
 pub fn whisper_hints_for_project(db: &Connection, project_id: i64) -> Result<Vec<String>> {
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
-        [project_id],
-        |r| r.get(0),
-    )?;
-    ensure!(exists, "Project not found.");
+    let archived_at: Option<String> = db
+        .query_row(
+            "SELECT archived_at FROM projects WHERE id = ?1",
+            [project_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("Project not found."))?;
+    if archived_at.is_some() {
+        return Ok(Vec::new());
+    }
     let mut stmt = db.prepare(
         "SELECT value FROM project_terms
          WHERE project_id = ?1 AND kind IN ('vocabulary', 'alias')
@@ -827,11 +832,12 @@ pub(crate) fn list_filtered(db: &Connection, filter: &SnapshotFilter) -> Result<
     }
     if let Some(pid) = filter.project_id {
         clauses.push(
-            "(mo.primary_project_id = ? OR EXISTS (SELECT 1 FROM meeting_project_links mpl WHERE mpl.meeting_id = m.id AND mpl.project_id = ?))"
+            "(mo.primary_project_id = ? OR EXISTS (SELECT 1 FROM meeting_project_links mpl JOIN projects p2 ON p2.id = mpl.project_id WHERE mpl.meeting_id = m.id AND mpl.project_id = ? AND (? OR p2.archived_at IS NULL)))"
                 .to_string(),
         );
         args.push(SqlValue::Integer(pid));
         args.push(SqlValue::Integer(pid));
+        args.push(SqlValue::Integer(i64::from(filter.include_archived)));
     }
     if filter.unassigned_only {
         clauses.push("mo.primary_project_id IS NULL".to_string());
@@ -1260,6 +1266,13 @@ mod tests {
         let conn = lib.db.lock().unwrap();
         let hints = whisper_hints_for_project(&conn, project.id).unwrap();
         assert_eq!(hints, vec!["Azure", "Project PHX"]);
+        drop(conn);
+
+        lib.archive_project(project.id).unwrap();
+        let conn = lib.db.lock().unwrap();
+        let archived_hints = whisper_hints_for_project(&conn, project.id).unwrap();
+        assert!(archived_hints.is_empty());
+        assert!(whisper_hints_for_project(&conn, 999_999).is_err());
     }
 
     #[test]
@@ -1485,6 +1498,57 @@ mod tests {
             .unwrap();
         assert_eq!(by_dur[0]["id"], m2);
         assert_eq!(by_dur[1]["id"], m1);
+
+        let fts_match = lib
+            .list_filtered(&SnapshotFilter {
+                query: "Cutover".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(fts_match.len(), 1);
+        assert_eq!(fts_match[0]["id"], m2);
+
+        {
+            let conn = lib.db.lock().unwrap();
+            conn.execute(
+                "UPDATE meeting_organization SET organization_state = 'needs_review' WHERE meeting_id = ?1",
+                [m2],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO meeting_project_links(meeting_id, project_id, confirmed_at) VALUES(?1, ?2, ?3)",
+                rusqlite::params![m2, phoenix.id, "2026-12-24T09:10:00Z"],
+            )
+            .unwrap();
+        }
+        let review_rows = lib
+            .list_filtered(&SnapshotFilter {
+                review_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(review_rows.len(), 1);
+        assert_eq!(review_rows[0]["id"], m2);
+
+        lib.archive_project(phoenix.id).unwrap();
+        let hidden_secondary = lib
+            .list_filtered(&SnapshotFilter {
+                project_id: Some(phoenix.id),
+                include_archived: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(hidden_secondary.is_empty());
+
+        let shown_secondary = lib
+            .list_filtered(&SnapshotFilter {
+                project_id: Some(phoenix.id),
+                include_archived: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(shown_secondary.len(), 1);
+        assert_eq!(shown_secondary[0]["id"], m2);
 
         let oldest = lib
             .list_filtered(&SnapshotFilter {
