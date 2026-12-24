@@ -347,7 +347,7 @@ impl DeviceMonitor {
             }
 
             let now = Instant::now();
-            let immediate = shared.immediate.swap(false, Ordering::AcqRel);
+            let mut immediate = shared.immediate.swap(false, Ordering::AcqRel);
             let dirty = shared.dirty.swap(false, Ordering::AcqRel);
             let bt_stage = shared.bt_stage.swap(false, Ordering::AcqRel);
 
@@ -370,7 +370,7 @@ impl DeviceMonitor {
                         poll_deadline = None;
                         resubscribe_deadline = None;
                         resubscribe_backoff = config.resubscribe_initial_backoff;
-                        shared.immediate.store(true, Ordering::Release);
+                        immediate = true;
                     }
                     Err(_) => {
                         resubscribe_backoff = resubscribe_backoff
@@ -400,7 +400,10 @@ impl DeviceMonitor {
                 if let Some(origin) = pending_bt_origin.take() {
                     bt_followups.clear();
                     for delay in &config.bt_followup_delays {
-                        bt_followups.push_back(origin + *delay);
+                        let target = origin + *delay;
+                        if target > now {
+                            bt_followups.push_back(target);
+                        }
                     }
                 }
 
@@ -564,14 +567,15 @@ mod tests {
     impl AudioBackend for MockBackend {
         fn scan(&self) -> Result<(Vec<DeviceEndpoint>, Vec<DeviceEndpoint>)> {
             let n = self.scan_count.fetch_add(1, Ordering::AcqRel) + 1;
+            let result = match &*self.state.lock().unwrap() {
+                Ok(pair) => Ok(pair.clone()),
+                Err(msg) => Err(anyhow::anyhow!("{msg}")),
+            };
             let hook = self.scan_hook.lock().unwrap().take();
             if let Some(h) = hook {
                 h(n);
             }
-            match &*self.state.lock().unwrap() {
-                Ok(pair) => Ok(pair.clone()),
-                Err(msg) => Err(anyhow::anyhow!("{msg}")),
-            }
+            result
         }
 
         fn subscribe(&self, signal: Box<dyn Fn(bool) + Send + Sync>) -> Result<Box<dyn Send>> {
@@ -827,5 +831,82 @@ mod tests {
         monitor.shutdown();
         assert!(!backend.subscribed_active.load(Ordering::Acquire));
         monitor.reconcile();
+    }
+
+    #[test]
+    fn resubscribe_recovery_runs_catchup_scan_without_dangling_immediate() {
+        let backend = MockBackend::new(
+            vec![ep("mic-1", "Built-in Mic", true)],
+            vec![ep("out-1", "Speakers", true)],
+        );
+        backend.fail_subscribe.store(true, Ordering::Release);
+
+        // Install hook before start: scan #1 is initial startup; we arm scan #2 (first poll)
+        // to enable subscribe and publish mic-2 before the 50ms resubscribe deadline fires.
+        let backend_hook = backend.clone();
+        *backend.scan_hook.lock().unwrap() = Some(Box::new(move |n| {
+            assert_eq!(n, 1);
+            let backend_poll = backend_hook.clone();
+            *backend_hook.scan_hook.lock().unwrap() = Some(Box::new(move |poll_n| {
+                assert_eq!(poll_n, 2);
+                backend_poll.set_devices(
+                    vec![
+                        ep("mic-1", "Built-in Mic", true),
+                        ep("mic-2", "Catchup USB Mic", false),
+                    ],
+                    vec![ep("out-1", "Speakers", true)],
+                );
+                backend_poll.fail_subscribe.store(false, Ordering::Release);
+            }));
+        }));
+
+        let mut cfg = fast_config();
+        cfg.poll_fallback = Duration::from_millis(30);
+        cfg.resubscribe_initial_backoff = Duration::from_millis(50);
+
+        let (tx, rx) = mpsc::channel::<DeviceSnapshot>();
+        let monitor = DeviceMonitor::start_with_config(
+            backend.clone(),
+            cfg,
+            Arc::new(move |snap| {
+                let _ = tx.send(snap.clone());
+            }),
+        );
+
+        // Resubscribe at ~50ms must immediately run a catch-up scan and emit mic-2.
+        let catchup = rx.recv_timeout(Duration::from_millis(300)).unwrap();
+        assert_eq!(catchup.inputs.len(), 2);
+        assert_eq!(monitor.snapshot().inputs[1].id, "mic-2");
+        assert!(backend.subscribed_active.load(Ordering::Acquire));
+
+        // Verify shared.immediate was not left dangling: a BT staged event after recovery
+        // still picks up its follow-up endpoint cleanly.
+        backend.set_devices(
+            vec![
+                ep("mic-1", "Built-in Mic", true),
+                ep("mic-2", "Catchup USB Mic", false),
+            ],
+            vec![
+                ep("out-1", "Speakers", true),
+                ep("bt-out", "Headset Stereo", false),
+            ],
+        );
+        backend.trigger(true);
+        let stage1 = rx.recv_timeout(Duration::from_millis(300)).unwrap();
+        assert_eq!(stage1.outputs.len(), 2);
+
+        backend.set_devices(
+            vec![
+                ep("mic-1", "Built-in Mic", true),
+                ep("mic-2", "Catchup USB Mic", false),
+                ep("bt-mic", "Headset Hands-Free", false),
+            ],
+            vec![
+                ep("out-1", "Speakers", true),
+                ep("bt-out", "Headset Stereo", false),
+            ],
+        );
+        let stage2 = rx.recv_timeout(Duration::from_millis(300)).unwrap();
+        assert_eq!(stage2.inputs.len(), 3);
     }
 }
