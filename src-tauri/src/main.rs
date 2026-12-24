@@ -2,21 +2,32 @@
 use anyhow::{Result, ensure};
 use meeting_assistant::{
     audio::Command,
-    classification::{LexicalSuggestionEngine, Thresholds},
+    classification::{
+        AUTO_FILE_ELIGIBILITY, CALIBRATED_HYBRID_WEIGHTS, ClassificationDecision,
+        DEFAULT_RECOMMENDED_EMBEDDING_MODEL, LexicalSuggestionEngine, SuggestionProvider,
+        Thresholds, TranscriptChunk,
+    },
     control_lock,
     device_monitor::{self, DeviceMonitor},
-    devices,
+    devices, embedding_models,
+    embeddings::{self, FastEmbedOnnxProvider, HybridSuggestionEngine},
     library::{Library, atomic, render, valid_root},
-    models, policy, project_jobs,
+    models,
+    organization::{
+        self, MeetingCoordinator, OrgChangeRequest, QuarantineResolution, StoredSuggestionProvider,
+    },
+    policy, project_jobs,
+    projects::{ProjectInput, ProjectRecord, RemoveResolution, SnapshotFilter},
     queue::{self, Runtime},
     retention,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -35,6 +46,125 @@ use windows::Win32::{
 };
 static RT: OnceLock<Arc<Runtime>> = OnceLock::new();
 static MONITOR: OnceLock<Arc<DeviceMonitor>> = OnceLock::new();
+
+struct OrgRuntime {
+    coordinator: Arc<MeetingCoordinator>,
+    embed_transfer: Arc<Mutex<String>>,
+    reindex_cancel: Arc<AtomicBool>,
+    reindex_status: Arc<Mutex<Value>>,
+}
+
+impl OrgRuntime {
+    fn new() -> Self {
+        Self {
+            coordinator: Arc::new(MeetingCoordinator::new()),
+            embed_transfer: Arc::new(Mutex::new(String::new())),
+            reindex_cancel: Arc::new(AtomicBool::new(false)),
+            reindex_status: Arc::new(Mutex::new(json!({
+                "running": false,
+                "projectsIndexed": 0,
+                "meetingsIndexed": 0,
+                "cancelled": false,
+                "error": null
+            }))),
+        }
+    }
+}
+
+fn locate_ort_dll() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("DESKSCRIBE_ORT_DLL") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() && embedding_models::verify_ort_dll(&p).unwrap_or(false) {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [dir.join("onnxruntime.dll"), dir.join("runtime").join("onnxruntime.dll")] {
+                if candidate.is_file() && embedding_models::verify_ort_dll(&candidate).unwrap_or(false) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let dev = PathBuf::from("src-tauri/target/runtime/onnxruntime.dll");
+    if dev.is_file() && embedding_models::verify_ort_dll(&dev).unwrap_or(false) {
+        return Some(dev);
+    }
+    None
+}
+
+/// Production suggestion engine that dynamically uses a verified local ONNX embedding model
+/// when enabled and installed, and falls back to lexical-only (Suggestion Mode) otherwise.
+struct DesktopSuggestionEngine {
+    db: Arc<Library>,
+    cached_provider: Mutex<Option<(String, Arc<FastEmbedOnnxProvider>)>>,
+}
+
+impl DesktopSuggestionEngine {
+    fn new(db: Arc<Library>) -> Self {
+        Self {
+            db,
+            cached_provider: Mutex::new(None),
+        }
+    }
+
+    fn active_semantic_provider(&self) -> Option<Arc<FastEmbedOnnxProvider>> {
+        let cfg = self.db.settings();
+        if cfg["semanticEnabled"] == false {
+            return None;
+        }
+        let model_id = cfg["embeddingModel"]
+            .as_str()
+            .filter(|s| !s.is_empty() && *s != "lexical-only")
+            .unwrap_or(DEFAULT_RECOMMENDED_EMBEDDING_MODEL);
+        let spec = embedding_models::find_spec(model_id).ok()?;
+        if !embedding_models::is_model_installed(&self.db.home, spec).unwrap_or(false) {
+            return None;
+        }
+        let ort_dll = locate_ort_dll()?;
+        let mut guard = self.cached_provider.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_id, prov)) = guard.as_ref() {
+            if cached_id == model_id {
+                return Some(prov.clone());
+            }
+        }
+        let model_dir = embedding_models::model_dir(&self.db.home, model_id).ok()?;
+        let provider = Arc::new(FastEmbedOnnxProvider::new(model_id, model_dir, ort_dll, 2).ok()?);
+        *guard = Some((model_id.to_string(), provider.clone()));
+        Some(provider)
+    }
+}
+
+impl SuggestionProvider for DesktopSuggestionEngine {
+    fn suggest(
+        &self,
+        chunks: &[TranscriptChunk],
+        title_hint: Option<&str>,
+        projects: &[ProjectRecord],
+        _thresholds: &Thresholds,
+    ) -> ClassificationDecision {
+        let cfg = self.db.settings();
+        let auto_opt_in = cfg["autoFileEnabled"] == true;
+        if let Some(provider) = self.active_semantic_provider() {
+            let thresholds = Thresholds::calibrated_for_semantic(auto_opt_in);
+            let engine = HybridSuggestionEngine::new(
+                provider.as_ref(),
+                CALIBRATED_HYBRID_WEIGHTS,
+                HashMap::new(),
+            );
+            engine.suggest(chunks, title_hint, projects, &thresholds)
+        } else {
+            let thresholds = Thresholds {
+                allow_auto_file: false,
+                ..Thresholds::default()
+            };
+            LexicalSuggestionEngine.suggest(chunks, title_hint, projects, &thresholds)
+        }
+    }
+}
+
+
 
 unsafe extern "system" fn power(
     hwnd: HWND,
@@ -576,6 +706,334 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
                 });
             }
         }
+        "projects_list" => {
+            let include_archived = args["includeArchived"] == true;
+            return Ok(serde_json::to_value(db.list_projects(include_archived)?)?);
+        }
+        "project_get" => {
+            return Ok(serde_json::to_value(db.get_project(id)?)?);
+        }
+        "project_save" => {
+            let input: ProjectInput = serde_json::from_value(args)?;
+            return Ok(serde_json::to_value(db.save_project(&input)?)?);
+        }
+        "project_archive" => {
+            db.archive_project(id)?;
+        }
+        "project_restore" => {
+            db.restore_project(id)?;
+        }
+        "project_remove_preview" => {
+            return Ok(serde_json::to_value(db.project_remove_preview(id)?)?);
+        }
+        "project_remove_confirm" => {
+            ensure!(args["confirmed"] == true, policy::notice("Confirm project removal first."));
+            let res: RemoveResolution = match args["action"].as_str().unwrap_or("unassign") {
+                "reassign" => RemoveResolution::Reassign(
+                    args["targetProjectId"]
+                        .as_i64()
+                        .ok_or_else(|| policy::notice("Choose a target project to reassign meetings."))?,
+                ),
+                _ => RemoveResolution::Unassign,
+            };
+            db.project_remove_confirm(id, res)?;
+        }
+        "project_folders" => {
+            let folders = db.open_project_folders(id)?;
+            if args["open"] == true {
+                if let Some(first) = folders.first() {
+                    folder(first)?;
+                }
+            }
+            return Ok(serde_json::to_value(folders)?);
+        }
+        "today_folders" => {
+            let folders = db.today_folders()?;
+            if args["open"] == true {
+                if let Some(idx) = args["index"].as_u64().map(|v| v as usize) {
+                    if let Some(target) = folders.get(idx) {
+                        folder(target)?;
+                    }
+                } else if let Some(first) = folders.first() {
+                    folder(first)?;
+                }
+            }
+            return Ok(serde_json::to_value(folders)?);
+        }
+        "meetings_filtered" => {
+            let filter: SnapshotFilter = serde_json::from_value(args).unwrap_or_default();
+            return Ok(Value::Array(db.list_filtered(&filter)?));
+        }
+        "set_meeting_locks" => {
+            let title = args.get("title").and_then(Value::as_str);
+            let project_id = args.get("projectId").map(|v| v.as_i64());
+            let meeting_type = args.get("meetingType").and_then(Value::as_str);
+            let audience = args.get("audience").and_then(Value::as_str).map(|s| {
+                meeting_assistant::project_schema::Audience::parse(s)
+            });
+            db.set_manual_locks(id, project_id, title, meeting_type, audience)?;
+        }
+        "unlock_org_field" => {
+            let field = args["field"].as_str().unwrap_or("");
+            db.unlock_org_field(id, field)?;
+        }
+        "org_suggestions_list" => {
+            let filter = SnapshotFilter {
+                review_only: true,
+                ..Default::default()
+            };
+            return Ok(Value::Array(db.list_filtered(&filter)?));
+        }
+        "org_preview" => {
+            let org = app.state::<Arc<OrgRuntime>>();
+            let requests: Vec<OrgChangeRequest> = serde_json::from_value(args["requests"].clone())?;
+            let now = chrono::Utc::now().timestamp();
+            let plan = organization::preview(&db, &org.coordinator, &requests, now)?;
+            return Ok(serde_json::to_value(plan)?);
+        }
+        "org_apply" => {
+            let org = app.state::<Arc<OrgRuntime>>();
+            let handle_id = args["handleId"].as_str().unwrap_or("");
+            let overrides: Vec<OrgChangeRequest> = args
+                .get("overrides")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default();
+            let confirmed_cross_drive = args["confirmedCrossDrive"] == true;
+            let now = chrono::Utc::now().timestamp();
+            if let Some(sel) = args.get("selectedIds").and_then(Value::as_array) {
+                let ids: Vec<i64> = sel.iter().filter_map(Value::as_i64).collect();
+                let cancel = AtomicBool::new(false);
+                let outcomes = organization::batch_apply_with_progress(
+                    &db,
+                    &org.coordinator,
+                    handle_id,
+                    &ids,
+                    &overrides,
+                    confirmed_cross_drive,
+                    false,
+                    "user",
+                    &cancel,
+                    now,
+                    |_| {},
+                )?;
+                return Ok(json!({ "outcomes": outcomes }));
+            }
+            let res = organization::apply(
+                &db,
+                &org.coordinator,
+                handle_id,
+                &overrides,
+                confirmed_cross_drive,
+                "user",
+                now,
+            )?;
+            return Ok(serde_json::to_value(res)?);
+        }
+        "org_undo" => {
+            let org = app.state::<Arc<OrgRuntime>>();
+            let history_id = args["historyId"].as_i64().unwrap_or(-1);
+            let now = chrono::Utc::now().timestamp();
+            let outcome = organization::undo(&db, &org.coordinator, history_id, now)?;
+            return Ok(serde_json::to_value(outcome)?);
+        }
+        "org_history" => {
+            let limit = args["limit"].as_i64().unwrap_or(50).clamp(1, 200);
+            let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
+            let mut stmt = conn.prepare(
+                "SELECT id, meeting_id, action, confirmed_by, prev_meta_json, next_meta_json, created_at, undone_at
+                 FROM organization_history ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows: Vec<Value> = stmt
+                .query_map([limit], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "meetingId": r.get::<_, i64>(1)?,
+                        "action": r.get::<_, String>(2)?,
+                        "confirmedBy": r.get::<_, String>(3)?,
+                        "prevMeta": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(Value::Null),
+                        "nextMeta": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
+                        "createdAt": r.get::<_, String>(6)?,
+                        "undoneAt": r.get::<_, Option<String>>(7)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            return Ok(Value::Array(rows));
+        }
+        "org_historical_preview" => {
+            let org = app.state::<Arc<OrgRuntime>>();
+            let items = organization::historical_preview(&db, &org.coordinator, &StoredSuggestionProvider)?;
+            return Ok(serde_json::to_value(items)?);
+        }
+        "org_quarantine_list" => {
+            let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
+            let mut stmt = conn.prepare(
+                "SELECT operation_id, meeting_id, phase, root, old_relative_path, new_relative_path, created_at
+                 FROM movement_journal WHERE phase IN ('planned', 'moved', 'quarantined') ORDER BY created_at DESC",
+            )?;
+            let rows: Vec<Value> = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "operationId": r.get::<_, String>(0)?,
+                        "meetingId": r.get::<_, i64>(1)?,
+                        "phase": r.get::<_, String>(2)?,
+                        "root": r.get::<_, String>(3)?,
+                        "oldRelativePath": r.get::<_, String>(4)?,
+                        "newRelativePath": r.get::<_, String>(5)?,
+                        "createdAt": r.get::<_, String>(6)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            return Ok(Value::Array(rows));
+        }
+        "org_quarantine_resolve" => {
+            let resolution = match args["action"].as_str().unwrap_or("") {
+                "finish_move" => QuarantineResolution::FinishMove,
+                "keep_original" => QuarantineResolution::KeepOriginal,
+                _ => return Err(policy::notice("Choose a valid quarantine resolution.")),
+            };
+            organization::resolve_quarantine(&db, id, resolution)?;
+        }
+        "playback_lease_acquire" => {
+            let org = app.state::<Arc<OrgRuntime>>();
+            let token = args["token"].as_str().unwrap_or("");
+            ensure!(!token.is_empty(), policy::notice("Invalid playback lease token."));
+            org.coordinator.playback_lease_acquire(id, token)?;
+            return Ok(json!({ "acquired": true, "token": token }));
+        }
+        "playback_lease_release" => {
+            let org = app.state::<Arc<OrgRuntime>>();
+            if let Some(token) = args["token"].as_str().filter(|s| !s.is_empty()) {
+                org.coordinator.playback_lease_release(token);
+            } else if id >= 0 {
+                org.coordinator.playback_lease_release_meeting(id);
+            }
+        }
+        "embedding_models_list" => {
+            let org = app.state::<Arc<OrgRuntime>>();
+            let ort_ok = locate_ort_dll().is_some();
+            let active_dl = org.embed_transfer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let reindex = org.reindex_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let list: Vec<Value> = embedding_models::CATALOG
+                .iter()
+                .map(|spec| {
+                    let installed = embedding_models::is_model_installed(&db.home, spec).unwrap_or(false);
+                    json!({
+                        "id": spec.id,
+                        "name": spec.name,
+                        "repoId": spec.repo_id,
+                        "dimensions": spec.dimensions,
+                        "license": spec.license,
+                        "gated": spec.gated,
+                        "downloadBytes": spec.download_bytes,
+                        "estRamMb": spec.est_ram_mb,
+                        "languages": spec.languages,
+                        "useCase": spec.use_case,
+                        "installed": installed,
+                        "recommended": spec.id == DEFAULT_RECOMMENDED_EMBEDDING_MODEL,
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "models": list,
+                "recommendedModel": DEFAULT_RECOMMENDED_EMBEDDING_MODEL,
+                "autoFileEligible": AUTO_FILE_ELIGIBILITY,
+                "ortAvailable": ort_ok,
+                "downloading": active_dl,
+                "reindex": reindex,
+            }));
+        }
+        "embedding_model_download" => {
+            let org = app.state::<Arc<OrgRuntime>>();
+            let model_id = args["modelId"].as_str().unwrap_or("").to_string();
+            let spec = embedding_models::find_spec(&model_id)?;
+            ensure!(!spec.gated, policy::notice("This model requires manual local import."));
+            {
+                let mut dl = org.embed_transfer.lock().unwrap_or_else(|e| e.into_inner());
+                ensure!(dl.is_empty(), policy::notice("Another embedding download is already in progress."));
+                *dl = model_id.clone();
+            }
+            let home = db.home.clone();
+            let org_ref = org.inner().clone();
+            let rt_ref = rt.inner().clone();
+            let db_ref = db.inner().clone();
+            std::thread::spawn(move || {
+                let cancel = AtomicBool::new(false);
+                let res = embedding_models::download_and_verify(&home, spec, |_, _| {}, &cancel);
+                *control_lock(&rt_ref.notice) = if res.is_ok() {
+                    "Embedding model verified and installed."
+                } else {
+                    "Embedding model download or verification failed. Check disk space and connection."
+                }
+                .into();
+                db_ref.bump();
+                org_ref.embed_transfer.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            });
+        }
+        "embedding_model_remove" => {
+            ensure!(args["confirmed"] == true, policy::notice("Confirm removal first."));
+            let model_id = args["modelId"].as_str().unwrap_or("");
+            embedding_models::remove_model(&db.home, model_id)?;
+            db.bump();
+        }
+        "embedding_reindex" => {
+            let org = app.state::<Arc<OrgRuntime>>();
+            let model_id = args["modelId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_RECOMMENDED_EMBEDDING_MODEL)
+                .to_string();
+            let spec = embedding_models::find_spec(&model_id)?;
+            ensure!(
+                embedding_models::is_model_installed(&db.home, spec).unwrap_or(false),
+                policy::notice("Download the embedding model before reindexing.")
+            );
+            let ort_dll = locate_ort_dll()
+                .ok_or_else(|| policy::notice("ONNX Runtime DLL is missing or failed verification."))?;
+            let model_dir = embedding_models::model_dir(&db.home, &model_id)?;
+            org.reindex_cancel.store(false, Ordering::Release);
+            *org.reindex_status.lock().unwrap_or_else(|e| e.into_inner()) = json!({
+                "running": true,
+                "projectsIndexed": 0,
+                "meetingsIndexed": 0,
+                "cancelled": false,
+                "error": null
+            });
+            let org_ref = org.inner().clone();
+            let db_ref = db.inner().clone();
+            std::thread::spawn(move || {
+                let outcome = FastEmbedOnnxProvider::new(&model_id, model_dir, ort_dll, 2)
+                    .and_then(|prov| embeddings::reindex_all_embeddings(&db_ref, &prov, &org_ref.reindex_cancel));
+                let mut st = org_ref.reindex_status.lock().unwrap_or_else(|e| e.into_inner());
+                match outcome {
+                    Ok(rep) => {
+                        *st = json!({
+                            "running": false,
+                            "projectsIndexed": rep.projects_indexed,
+                            "meetingsIndexed": rep.meetings_indexed,
+                            "cancelled": rep.cancelled,
+                            "cacheKey": rep.cache_key,
+                            "error": null
+                        });
+                    }
+                    Err(_) => {
+                        *st = json!({
+                            "running": false,
+                            "projectsIndexed": 0,
+                            "meetingsIndexed": 0,
+                            "cancelled": false,
+                            "error": "Reindex failed. Verify the embedding model and try again."
+                        });
+                    }
+                }
+                db_ref.bump();
+            });
+        }
+        "embedding_reindex_cancel" => {
+            let org = app.state::<Arc<OrgRuntime>>();
+            org.reindex_cancel.store(true, Ordering::Release);
+        }
         "minimize" => app
             .get_webview_window("main")
             .ok_or_else(|| policy::notice("Main window unavailable."))?
@@ -650,10 +1108,13 @@ fn main() {
             };
             let db = Arc::new(Library::open(root)?);
             db.recover()?;
+            let _ = organization::reconcile_startup(&db);
             let rt = Arc::new(Runtime::default());
+            let org_rt_state = Arc::new(OrgRuntime::new());
             let _ = RT.set(rt.clone());
             app.manage(db.clone());
             app.manage(rt.clone());
+            app.manage(org_rt_state);
             let monitor_app = app.handle().clone();
             let monitor = Arc::new(device_monitor::DeviceMonitor::start(
                 Arc::new(device_monitor::WasapiBackend),
@@ -675,7 +1136,7 @@ fn main() {
                 *control_lock(&rt.notice) =
                     policy::public_message(&err, "Shortcut conflict. Check Settings.");
             }
-            let open = MenuItem::with_id(app, "open", "Open MeetingAssistant", true, None::<&str>)?;
+            let open = MenuItem::with_id(app, "open", "Open DeskScribe", true, None::<&str>)?;
             let toggle = MenuItem::with_id(app, "toggle", "Start or stop", true, None::<&str>)?;
             let pause = MenuItem::with_id(app, "pause", "Pause or resume", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -686,7 +1147,7 @@ fn main() {
                         .ok_or("Window icon unavailable")?
                         .clone(),
                 )
-                .tooltip("MeetingAssistant · Idle")
+                .tooltip("DeskScribe · Idle")
                 .menu(&menu)
                 .on_menu_event(|app, e| match e.id().as_ref() {
                     "toggle" => handle_shortcut(app, 0),
@@ -718,10 +1179,10 @@ fn main() {
                         prior_mode = s.mode.clone();
                     }
                     let title = if s.mode.is_empty() {
-                        "MeetingAssistant".to_string()
+                        "DeskScribe".to_string()
                     } else {
                         format!(
-                            "MeetingAssistant · {} {:02}:{:02}",
+                            "DeskScribe · {} {:02}:{:02}",
                             s.mode,
                             s.ms / 60000,
                             s.ms / 1000 % 60
@@ -787,13 +1248,14 @@ fn main() {
                 }
             });
             let org_shutdown_worker = org_shutdown.clone();
+            let engine = Arc::new(DesktopSuggestionEngine::new(org_db.clone()));
             std::thread::spawn(move || {
                 project_jobs::run_org_worker_loop(
                     org_db,
-                    Arc::new(LexicalSuggestionEngine),
+                    engine,
                     org_preempt,
                     org_shutdown_worker,
-                    "lexical-only".to_string(),
+                    "desktop-hybrid".to_string(),
                     project_jobs::ALGO_VERSION.to_string(),
                     Thresholds::default(),
                 );

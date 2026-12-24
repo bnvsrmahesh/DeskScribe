@@ -99,8 +99,28 @@ pub fn validate(p: &Value) -> Result<()> {
         "vocabularyEnabled",
         "rememberCorrections",
         "startup",
+        "organizationEnabled",
+        "semanticEnabled",
+        "autoFileEnabled",
     ] {
         ensure!(p.get(key).is_none_or(Value::is_boolean));
+    }
+    if let Some(em) = p.get("embeddingModel") {
+        let s = em
+            .as_str()
+            .ok_or_else(|| notice("Choose a supported embedding model."))?;
+        ensure!(
+            s.is_empty()
+                || s == "lexical-only"
+                || crate::embedding_models::find_spec(s).is_ok(),
+            notice("Choose a supported embedding model.")
+        );
+    }
+    if let Some(fo) = p.get("folderOrganization") {
+        ensure!(
+            matches!(fo.as_str(), Some("flat" | "by_project")),
+            notice("Choose a supported folder organization mode.")
+        );
     }
     if let Some(q) = p.get("quality") {
         ensure!(matches!(q.as_str(), Some("fast" | "balanced" | "high")));
