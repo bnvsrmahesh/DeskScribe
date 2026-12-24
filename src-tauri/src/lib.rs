@@ -8,6 +8,7 @@ pub mod policy;
 pub mod preprocess;
 pub mod profiles;
 pub mod project_schema;
+pub mod projects;
 pub mod queue;
 pub mod retention;
 pub mod timeline;

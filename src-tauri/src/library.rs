@@ -1,4 +1,8 @@
 use crate::policy::notice;
+use crate::projects::{
+    MeetingOrgSummary, ProjectInput, ProjectRecord, ProjectRemovePreview, ProjectSummary,
+    RemoveResolution, SnapshotFilter, StartOrgIntent,
+};
 use crate::timeline::header;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, FixedOffset};
@@ -305,6 +309,23 @@ impl Library {
             .unwrap_or_else(|| self.home.join("Recordings"))
     }
     pub fn reserve(&self, time: DateTime<FixedOffset>) -> Result<i64> {
+        self.reserve_with_intent(time, &StartOrgIntent::default())
+    }
+    pub fn reserve_with_intent(
+        &self,
+        time: DateTime<FixedOffset>,
+        intent: &StartOrgIntent,
+    ) -> Result<i64> {
+        let initial_title = intent.title.as_deref().map(str::trim).unwrap_or("");
+        ensure!(initial_title.len() < 512, "Meeting title is too long.");
+        let title_locked = !initial_title.is_empty();
+        if intent.mode == crate::projects::IntentMode::ExplicitProject {
+            let pid = intent
+                .project_id
+                .ok_or_else(|| anyhow::anyhow!("Select a project before starting."))?;
+            let db = self.connection()?;
+            crate::projects::ensure_assignable_project(&db, pid)?;
+        }
         let root = self.root();
         let base = valid_root(&root)?;
         let date = time.format("%Y-%m-%d").to_string();
@@ -322,28 +343,111 @@ impl Library {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
-            let mut db = self.connection()?;
-            let tx = db.transaction()?;
-            tx.execute(
-                "INSERT INTO meetings(root,folder,started) VALUES(?,?,?)",
-                params![
-                    root.to_string_lossy(),
-                    format!("{date}/{name}"),
-                    time.to_rfc3339()
-                ],
-            )?;
-            let id = tx.last_insert_rowid();
-            atomic(
-                &dir.join("Metadata.json"),
-                &serde_json::to_vec_pretty(
-                    &json!({"schema":1,"id":id,"started":time,"channels":["Me","Computer audio"],"rate":16000}),
-                )?,
-            )?;
-            tx.commit()?;
-            self.bump();
-            return Ok(id);
+            let result: Result<i64> = (|| {
+                let mut db = self.connection()?;
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "INSERT INTO meetings(root,folder,started,title) VALUES(?,?,?,?)",
+                    params![
+                        root.to_string_lossy(),
+                        format!("{date}/{name}"),
+                        time.to_rfc3339(),
+                        initial_title
+                    ],
+                )?;
+                let id = tx.last_insert_rowid();
+                crate::projects::insert_reserved_org(&tx, id, time, intent, title_locked)?;
+                atomic(
+                    &dir.join("Metadata.json"),
+                    &serde_json::to_vec_pretty(
+                        &json!({"schema":1,"id":id,"started":time,"channels":["Me","Computer audio"],"rate":16000}),
+                    )?,
+                )?;
+                tx.commit()?;
+                Ok(id)
+            })();
+            match result {
+                Ok(id) => {
+                    self.bump();
+                    return Ok(id);
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(dir.join("Metadata.json"));
+                    let _ = fs::remove_file(dir.join("Metadata.json.partial"));
+                    let _ = fs::remove_dir(&dir);
+                    return Err(err);
+                }
+            }
         }
         anyhow::bail!("Folder limit")
+    }
+    pub fn save_project(&self, input: &ProjectInput) -> Result<ProjectRecord> {
+        let mut db = self.connection()?;
+        let record = crate::projects::save_project(&mut db, input)?;
+        self.bump();
+        Ok(record)
+    }
+    pub fn list_projects(&self, include_archived: bool) -> Result<Vec<ProjectSummary>> {
+        let db = self.connection()?;
+        crate::projects::list_projects(&db, include_archived)
+    }
+    pub fn get_project(&self, id: i64) -> Result<ProjectRecord> {
+        let db = self.connection()?;
+        crate::projects::get_project(&db, id)
+    }
+    pub fn archive_project(&self, id: i64) -> Result<()> {
+        let mut db = self.connection()?;
+        if crate::projects::archive_project(&mut db, id)? {
+            self.bump();
+        }
+        Ok(())
+    }
+    pub fn restore_project(&self, id: i64) -> Result<()> {
+        let mut db = self.connection()?;
+        if crate::projects::restore_project(&mut db, id)? {
+            self.bump();
+        }
+        Ok(())
+    }
+    pub fn project_remove_preview(&self, id: i64) -> Result<ProjectRemovePreview> {
+        let db = self.connection()?;
+        crate::projects::project_remove_preview(&db, id)
+    }
+    pub fn project_remove_confirm(&self, id: i64, resolution: RemoveResolution) -> Result<()> {
+        let mut db = self.connection()?;
+        crate::projects::project_remove_confirm(&mut db, id, resolution)?;
+        self.bump();
+        Ok(())
+    }
+    pub fn list_filtered(&self, filter: &SnapshotFilter) -> Result<Vec<Value>> {
+        let db = self.connection()?;
+        crate::projects::list_filtered(&db, filter)
+    }
+    pub fn set_manual_locks(
+        &self,
+        meeting_id: i64,
+        project_id: Option<Option<i64>>,
+        title: Option<&str>,
+        meeting_type: Option<&str>,
+        audience: Option<crate::project_schema::Audience>,
+    ) -> Result<MeetingOrgSummary> {
+        let mut db = self.connection()?;
+        let summary = crate::projects::set_manual_locks(
+            &mut db,
+            meeting_id,
+            project_id,
+            title,
+            meeting_type,
+            audience,
+        )?;
+        self.bump();
+        Ok(summary)
+    }
+    pub fn unlock_org_field(&self, meeting_id: i64, field: &str) -> Result<()> {
+        let mut db = self.connection()?;
+        crate::projects::unlock_org_field(&mut db, meeting_id, field)?;
+        self.bump();
+        Ok(())
     }
     pub fn dir(&self, id: i64) -> Result<PathBuf> {
         let (root, folder): (String, String) = self.connection()?.query_row(
@@ -527,37 +631,27 @@ impl Library {
         Ok(())
     }
     pub fn list(&self, query: &str) -> Result<Vec<Value>> {
-        let query = query.trim();
-        ensure!(query.len() <= 512);
-        let db = self.connection()?;
-        let mut q=db.prepare("SELECT id,started,title,duration,state,progress,warning,
-            has_text,
-            coalesce((SELECT reason FROM job_failures WHERE meeting=meetings.id),''),
-            coalesce((SELECT max(done)/64 FROM job_chunks WHERE meeting=meetings.id),0),
-            has_speech,
-            options
-            FROM meetings WHERE ?1='' OR instr(lower(title),lower(?1)) OR id IN(SELECT rowid FROM searchable WHERE searchable MATCH ?2) ORDER BY id DESC")?;
-        let pattern = format!("\"{}\"", query.replace('"', "\"\""));
-        let rows = q.query_map(params![query, pattern], |r| {
-            let opts: Value = serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or(json!({}));
-            Ok(json!({
-                "id":r.get::<_,i64>(0)?, "started":r.get::<_,String>(1)?,
-                "title":r.get::<_,String>(2)?, "duration":r.get::<_,i64>(3)?,
-                "state":r.get::<_,String>(4)?, "progress":r.get::<_,i32>(5)?,
-                "warning":r.get::<_,String>(6)?, "text":r.get::<_,i64>(7)? != 0,
-                "failure":r.get::<_,String>(8)?, "processedMs":r.get::<_,i64>(9)?,
-                "hasSpeech": r.get::<_, i64>(10)? != 0,
-                "disableVocab": opts["disableVocab"] == true
-            }))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.list_filtered(&SnapshotFilter {
+            query: query.to_string(),
+            include_archived: true,
+            ..Default::default()
+        })
     }
     pub fn rename(&self, id: i64, title: &str) -> Result<()> {
         ensure!(title.len() < 512);
-        self.connection()?.execute(
+        let trimmed = title.trim();
+        let locked = i64::from(!trimmed.is_empty());
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE meetings SET title=? WHERE id=?",
-            params![title.trim(), id],
+            params![trimmed, id],
         )?;
+        tx.execute(
+            "UPDATE meeting_organization SET title_locked=?, updated_at=? WHERE meeting_id=?",
+            params![locked, chrono::Utc::now().to_rfc3339(), id],
+        )?;
+        tx.commit()?;
         self.bump();
         Ok(())
     }

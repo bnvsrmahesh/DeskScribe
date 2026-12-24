@@ -1117,13 +1117,17 @@ fn project_schema_enforces_restrict_on_projects_and_cascade_on_meetings() {
     )
     .unwrap();
 
-    // Reference project from meeting_organization, meeting_project_links, and confirmed_examples.
-    conn.execute(
-        "INSERT INTO meeting_organization(meeting_id,primary_project_id,assignment_source,updated_at)
-         VALUES(?,100,'manual','2026-01-01T00:00:00Z')",
-        [id],
-    )
-    .unwrap();
+    // Reference project from meeting_organization (created by reserve()), meeting_project_links, and confirmed_examples.
+    assert_eq!(
+        conn.execute(
+            "UPDATE meeting_organization
+             SET primary_project_id=100, assignment_source='manual', updated_at='2026-01-01T00:00:00Z'
+             WHERE meeting_id=?",
+            [id],
+        )
+        .unwrap(),
+        1
+    );
     conn.execute(
         "INSERT INTO meeting_project_links(meeting_id,project_id,confirmed_at) VALUES(?,100,'2026-01-01T00:00:00Z')",
         [id],
@@ -1224,4 +1228,238 @@ fn project_schema_movement_journal_allows_multiple_terminal_rows_but_one_active_
     )
     .unwrap();
     insert("op-active-quarantined", "quarantined").unwrap();
+}
+
+#[test]
+fn project_crud_summary_stats_remove_and_intent_end_to_end() {
+    use meeting_assistant::project_schema::Audience;
+    use meeting_assistant::projects::{
+        IntentMode, ProjectInput, ProjectTermInput, RemoveResolution, SnapshotFilter,
+        StartOrgIntent, TermKind, whisper_hints_for_project,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = Library::open(temp.path().into()).unwrap();
+
+    // 1. Validation, collision rejection, term deduplication.
+    assert!(
+        db.save_project(&ProjectInput {
+            id: None,
+            name: "Unfiled".into(),
+            description: String::new(),
+            client: String::new(),
+            code: String::new(),
+            color: String::new(),
+            default_audience: Audience::Unknown,
+            terms: vec![],
+        })
+        .is_err()
+    );
+    let phoenix = db
+        .save_project(&ProjectInput {
+            id: None,
+            name: "Phoenix".into(),
+            description: "Cloud migration".into(),
+            client: "Acme".into(),
+            code: "PHX".into(),
+            color: "#2563eb".into(),
+            default_audience: Audience::External,
+            terms: vec![
+                ProjectTermInput {
+                    kind: TermKind::Vocabulary,
+                    value: "Databricks".into(),
+                },
+                ProjectTermInput {
+                    kind: TermKind::Vocabulary,
+                    value: "  databricks ".into(),
+                },
+                ProjectTermInput {
+                    kind: TermKind::Alias,
+                    value: "PHX Core".into(),
+                },
+                ProjectTermInput {
+                    kind: TermKind::TranscriptionVariant,
+                    value: "Feenix".into(),
+                },
+                ProjectTermInput {
+                    kind: TermKind::Exclusion,
+                    value: "Phoenix city".into(),
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(phoenix.terms.len(), 4);
+    assert!(
+        db.save_project(&ProjectInput {
+            id: None,
+            name: " phoenix ".into(),
+            description: String::new(),
+            client: String::new(),
+            code: String::new(),
+            color: String::new(),
+            default_audience: Audience::Unknown,
+            terms: vec![],
+        })
+        .is_err()
+    );
+    {
+        let conn = db.db.lock().unwrap();
+        assert_eq!(
+            whisper_hints_for_project(&conn, phoenix.id).unwrap(),
+            vec!["Databricks", "PHX Core"]
+        );
+    }
+
+    // 2. Reserve across two roots and verify summary stats + distinct root_paths.
+    let t1 = chrono::DateTime::parse_from_rfc3339("2026-12-20T10:00:00+00:00").unwrap();
+    let m1 = db
+        .reserve_with_intent(
+            t1,
+            &StartOrgIntent {
+                mode: IntentMode::ExplicitProject,
+                project_id: Some(phoenix.id),
+                title: Some("Migration Kickoff".into()),
+            },
+        )
+        .unwrap();
+    let root1 = db.root().to_string_lossy().into_owned();
+    db.finish(m1, 45_000, true).unwrap(); // queued
+
+    let alt_root = temp.path().join("SecondRoot");
+    std::fs::create_dir(&alt_root).unwrap();
+    db.change_root(&alt_root).unwrap();
+    let t2 = chrono::DateTime::parse_from_rfc3339("2026-12-24T11:30:00+00:00").unwrap();
+    let m2 = db
+        .reserve_with_intent(
+            t2,
+            &StartOrgIntent {
+                mode: IntentMode::ExplicitProject,
+                project_id: Some(phoenix.id),
+                title: None,
+            },
+        )
+        .unwrap();
+    db.finish(m2, 90_000, false).unwrap();
+    db.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE meeting_organization SET organization_state = 'needs_review' WHERE meeting_id = ?",
+            [m2],
+        )
+        .unwrap();
+
+    let summaries = db.list_projects(false).unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].meeting_count, 2);
+    assert_eq!(summaries[0].total_duration_ms, 135_000);
+    assert_eq!(summaries[0].pending_transcription_count, 1);
+    assert_eq!(summaries[0].needs_review_count, 1);
+    assert_eq!(summaries[0].last_meeting_at.as_deref(), Some(t2.to_rfc3339().as_str()));
+    assert_eq!(summaries[0].root_paths.len(), 2);
+    assert!(summaries[0].root_paths.contains(&root1));
+    assert!(
+        summaries[0]
+            .root_paths
+            .contains(&alt_root.to_string_lossy().into_owned())
+    );
+
+    // 3. Archive hides from active list & default list_filtered, preserves browsing via include_archived.
+    db.archive_project(phoenix.id).unwrap();
+    assert!(db.list_projects(false).unwrap().is_empty());
+    assert!(
+        db.list_filtered(&SnapshotFilter {
+            include_archived: false,
+            ..Default::default()
+        })
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        db.list_filtered(&SnapshotFilter {
+            include_archived: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .len(),
+        2
+    );
+    assert_eq!(db.list("").unwrap().len(), 2);
+    db.restore_project(phoenix.id).unwrap();
+
+    // 4. Rename updates title_locked independently.
+    db.rename(m2, "Cutover Plan").unwrap();
+    let m2_row = db
+        .list_filtered(&SnapshotFilter {
+            review_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(m2_row.len(), 1);
+    assert_eq!(m2_row[0]["id"], m2);
+    assert_eq!(m2_row[0]["org"]["titleLocked"], true);
+    db.rename(m2, "   ").unwrap();
+    let m2_cleared = db
+        .list_filtered(&SnapshotFilter {
+            review_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(m2_cleared[0]["org"]["titleLocked"], false);
+
+    // 5. Remove preview & confirm with overlapping secondary links + confirmed examples.
+    let atlas = db
+        .save_project(&ProjectInput {
+            id: None,
+            name: "Atlas".into(),
+            description: String::new(),
+            client: String::new(),
+            code: "ATL".into(),
+            color: String::new(),
+            default_audience: Audience::Internal,
+            terms: vec![],
+        })
+        .unwrap();
+    let m3 = db
+        .reserve_with_intent(t2 + chrono::Duration::minutes(30), &StartOrgIntent::default())
+        .unwrap();
+    {
+        let conn = db.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO meeting_project_links(meeting_id, project_id, confirmed_at) VALUES(?1, ?2, ?3)",
+            rusqlite::params![m3, phoenix.id, "2026-12-24T12:00:00Z"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meeting_project_links(meeting_id, project_id, confirmed_at) VALUES(?1, ?2, ?3)",
+            rusqlite::params![m3, atlas.id, "2026-12-24T12:00:00Z"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO confirmed_examples(meeting_id, project_id, transcript_version_id, confirmed_at) VALUES(?1, ?2, NULL, ?3)",
+            rusqlite::params![m1, phoenix.id, "2026-12-24T12:00:00Z"],
+        )
+        .unwrap();
+    }
+    let preview = db.project_remove_preview(phoenix.id).unwrap();
+    assert_eq!(preview.primary_meeting_count, 2);
+    assert_eq!(preview.secondary_link_count, 1);
+    assert_eq!(preview.confirmed_example_count, 1);
+
+    // Direct SQL delete MUST fail due to ON DELETE RESTRICT.
+    assert!(
+        db.db
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM projects WHERE id = ?", [phoenix.id])
+            .is_err()
+    );
+
+    db.project_remove_confirm(phoenix.id, RemoveResolution::Reassign(atlas.id))
+        .unwrap();
+    assert!(db.get_project(phoenix.id).is_err());
+    let atlas_after = db.project_remove_preview(atlas.id).unwrap();
+    assert_eq!(atlas_after.primary_meeting_count, 2);
+    assert_eq!(atlas_after.secondary_link_count, 1);
+    assert_eq!(atlas_after.confirmed_example_count, 1);
 }

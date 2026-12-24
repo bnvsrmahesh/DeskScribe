@@ -1,6 +1,7 @@
 use crate::{
     devices::{self, Discontinuity, Event, Sources, Stop},
     library::{Library, repair},
+    projects::StartOrgIntent,
     timeline::{Timeline, cutoff, header, ready},
 };
 use anyhow::{Result, ensure};
@@ -537,6 +538,75 @@ mod tests {
         recorder.control(Command::Stop).unwrap();
         wait(&recorder.status, "");
     }
+    #[test]
+    fn start_with_intent_ignores_intent_during_test_and_persists_during_record() {
+        use crate::projects::{IntentMode, ProjectInput, ProjectTermInput, TermKind};
+        use crate::project_schema::Audience;
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(Library::open(temp.path().into()).unwrap());
+        let mut recorder = Recorder::default();
+
+        // test == true must ignore even an invalid project_id and title, creating zero DB rows.
+        recorder
+            .start_with_intent_inner(
+                db.clone(),
+                ["a".into(), "b".into()],
+                true,
+                StartOrgIntent {
+                    mode: IntentMode::ExplicitProject,
+                    project_id: Some(99999),
+                    title: Some("Should never persist".into()),
+                },
+                generated,
+            )
+            .unwrap();
+        wait(&recorder.status, "testing");
+        recorder.control(Command::Stop).unwrap();
+        wait(&recorder.status, "");
+        assert!(db.list("").unwrap().is_empty());
+
+        // test == false persists ExplicitProject intent and pre-set title lock.
+        let project = db
+            .save_project(&ProjectInput {
+                id: None,
+                name: "Phoenix".into(),
+                description: String::new(),
+                client: String::new(),
+                code: "PHX".into(),
+                color: String::new(),
+                default_audience: Audience::External,
+                terms: vec![ProjectTermInput {
+                    kind: TermKind::Vocabulary,
+                    value: "Azure".into(),
+                }],
+            })
+            .unwrap();
+        recorder
+            .start_with_intent_inner(
+                db.clone(),
+                ["a".into(), "b".into()],
+                false,
+                StartOrgIntent {
+                    mode: IntentMode::ExplicitProject,
+                    project_id: Some(project.id),
+                    title: Some("Planned Review".into()),
+                },
+                generated,
+            )
+            .unwrap();
+        wait(&recorder.status, "recording");
+        recorder.control(Command::Stop).unwrap();
+        wait(&recorder.status, "");
+        let rows = db.list("").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], "Planned Review");
+        assert_eq!(rows[0]["org"]["primaryProjectId"], project.id);
+        assert_eq!(rows[0]["org"]["assignmentSource"], "manual");
+        assert_eq!(rows[0]["org"]["projectLocked"], true);
+        assert_eq!(rows[0]["org"]["titleLocked"], true);
+        assert_eq!(rows[0]["org"]["audience"], "Unknown");
+        assert_eq!(rows[0]["org"]["audienceLocked"], false);
+    }
 }
 use std::{
     fs::OpenOptions,
@@ -603,6 +673,25 @@ impl Recorder {
         self.control(Command::Switch(channel, id))
     }
     pub fn start(&mut self, db: Arc<Library>, ids: Sources, test: bool) -> Result<()> {
+        self.start_with_intent(db, ids, test, StartOrgIntent::default())
+    }
+    pub fn start_with_intent(
+        &mut self,
+        db: Arc<Library>,
+        ids: Sources,
+        test: bool,
+        intent: StartOrgIntent,
+    ) -> Result<()> {
+        self.start_with_intent_inner(db, ids, test, intent, devices::capture)
+    }
+    fn start_with_intent_inner(
+        &mut self,
+        db: Arc<Library>,
+        ids: Sources,
+        test: bool,
+        intent: StartOrgIntent,
+        capture: Capture,
+    ) -> Result<()> {
         ensure!(!self.active());
         if !test {
             ensure!(
@@ -615,9 +704,9 @@ impl Recorder {
         let id = if test {
             None
         } else {
-            Some(db.reserve(chrono::Local::now().fixed_offset())?)
+            Some(db.reserve_with_intent(chrono::Local::now().fixed_offset(), &intent)?)
         };
-        self.launch(db, id, ids, devices::capture)
+        self.launch(db, id, ids, capture)
     }
     fn launch(
         &mut self,
