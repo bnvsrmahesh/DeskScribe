@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import {
   render,
   renderHook,
@@ -1345,6 +1346,7 @@ test("useAudioDevices registers listener before snapshot, ignores stale revision
     resolveEarlyListen(earlyUnlisten);
   });
   expect(earlyUnlisten).toHaveBeenCalledTimes(1);
+  expect(earlyCall).not.toHaveBeenCalled();
 
   // Null device_snapshot falls back cleanly to legacy "devices".
   listenSpy.impl = null;
@@ -1372,28 +1374,7 @@ test("useAudioDevices registers listener before snapshot, ignores stale revision
 });
 
 test("devices-changed updates Home and Settings dropdowns automatically and keeps missing pinned device disabled", async () => {
-  open(
-    {
-      deviceSnapshot: {
-        revision: 1,
-        inputs: [
-          { id: "mic", name: "Built-in Mic", default: true, available: true },
-          {
-            id: "pinned-gone",
-            name: "Saved device (Unavailable)",
-            default: false,
-            available: false,
-          },
-        ],
-        outputs: [
-          { id: "pc", name: "Speakers", default: true, available: true },
-        ],
-        stale: false,
-      },
-    },
-    undefined,
-    { mic: "pinned-gone", output: "" },
-  );
+  open({}, undefined, { mic: "pinned-gone", output: "" });
   const baseImpl = api.getMockImplementation()!;
   api.mockImplementation((cmd, payload) => {
     if (payload.action === "device_snapshot") {
@@ -1661,4 +1642,155 @@ test("Home and Settings omit WASAPI rev and Capturing WAV to staging jargon", as
   await screen.findByRole("combobox", { name: "Microphone" });
   expect(document.body.textContent).not.toMatch(/WASAPI rev/i);
   expect(document.body.textContent).not.toMatch(/Capturing WAV to staging/i);
+});
+
+test("manual switch away from Default during recording does not trigger spurious Switch audio banner", async () => {
+  let activeSources = ["mic", "pc"];
+  api.mockImplementation(async (_name, { action, args }) => {
+    if (action === "snapshot") {
+      return {
+        status: {
+          mode: "recording",
+          ms: 2000,
+          levels: [0.2, 0.2],
+          live: [true, true],
+          sources: activeSources,
+          warning: "",
+        },
+        items: [],
+        models: [],
+        root: "D:/Old",
+        notice: "",
+        transfer: "",
+      };
+    }
+    if (action === "settings") return { mic: "", output: "" };
+    if (action === "device_snapshot") {
+      return {
+        revision: 1,
+        inputs: [
+          { id: "mic", name: "Built-in Mic", default: true, available: true },
+          { id: "usb", name: "USB Mic", default: false, available: true },
+        ],
+        outputs: [
+          { id: "pc", name: "Speakers", default: true, available: true },
+        ],
+        stale: false,
+      };
+    }
+    if (action === "switch" && args?.confirmed) {
+      activeSources = activeSources.map((src, i) =>
+        i === args.channel ? args.device : src,
+      );
+      return null;
+    }
+    return null;
+  });
+  render(<App />);
+
+  const micSelect = (await screen.findByRole("combobox", {
+    name: "Microphone",
+  })) as HTMLSelectElement;
+  await waitFor(() => expect(micSelect.value).toBe("mic"));
+  expect(screen.queryByRole("button", { name: "Switch audio" })).toBeNull();
+
+  fireEvent.change(micSelect, { target: { value: "usb" } });
+  fireEvent.click(await screen.findByRole("button", { name: "Switch source" }));
+  await waitFor(() => expect(micSelect.value).toBe("usb"), { timeout: 1000 });
+  expect(screen.queryByRole("button", { name: "Switch audio" })).toBeNull();
+});
+
+test("pinned channel mid-session default move keeps Switch audio banner under StrictMode and reflects renamed endpoint", async () => {
+  api.mockImplementation(async (_name, { action }) => {
+    if (action === "snapshot") {
+      return {
+        status: {
+          mode: "recording",
+          ms: 2000,
+          levels: [0.2, 0.2],
+          live: [true, true],
+          sources: ["usb", "pc"],
+          warning: "",
+        },
+        items: [],
+        models: [],
+        root: "D:/Old",
+        notice: "",
+        transfer: "",
+      };
+    }
+    if (action === "settings") return { mic: "usb", output: "pc" };
+    if (action === "device_snapshot") {
+      return {
+        revision: 1,
+        inputs: [
+          { id: "mic", name: "Built-in Mic", default: true, available: true },
+          { id: "usb", name: "USB Mic", default: false, available: true },
+        ],
+        outputs: [
+          { id: "pc", name: "Speakers", default: true, available: true },
+          { id: "bt", name: "Headset", default: false, available: true },
+        ],
+        stale: false,
+      };
+    }
+    return null;
+  });
+
+  render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
+
+  const outSelect = (await screen.findByRole("combobox", {
+    name: "Computer audio",
+  })) as HTMLSelectElement;
+  await waitFor(() => expect(outSelect.value).toBe("pc"));
+  expect(screen.queryByRole("button", { name: "Switch audio" })).toBeNull();
+
+  await act(async () => {
+    events.get("devices-changed")({
+      payload: {
+        revision: 2,
+        inputs: [
+          { id: "mic", name: "Built-in Mic", default: true, available: true },
+          { id: "usb", name: "USB Mic", default: false, available: true },
+        ],
+        outputs: [
+          { id: "pc", name: "Speakers", default: false, available: true },
+          { id: "bt", name: "Headset", default: true, available: true },
+        ],
+        stale: false,
+      },
+    });
+  });
+
+  const switchBtn = await screen.findByRole("button", { name: "Switch audio" });
+  expect(switchBtn.closest('[role="status"]')?.textContent).toContain(
+    "Headset",
+  );
+
+  // Same default id renamed in a newer revision updates the banner name immediately.
+  await act(async () => {
+    events.get("devices-changed")({
+      payload: {
+        revision: 3,
+        inputs: [
+          { id: "mic", name: "Built-in Mic", default: true, available: true },
+          { id: "usb", name: "USB Mic", default: false, available: true },
+        ],
+        outputs: [
+          { id: "pc", name: "Speakers", default: false, available: true },
+          { id: "bt", name: "Headset Pro", default: true, available: true },
+        ],
+        stale: false,
+      },
+    });
+  });
+  expect(
+    screen
+      .getByRole("button", { name: "Switch audio" })
+      .closest('[role="status"]')?.textContent,
+  ).toContain("Headset Pro");
 });

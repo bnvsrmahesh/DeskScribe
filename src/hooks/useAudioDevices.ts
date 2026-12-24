@@ -82,10 +82,13 @@ export function useAudioDevices(
   }, []);
 
   const loadSnapshot = useCallback(
-    async (reconcile: boolean) => {
+    async (
+      reconcile: boolean,
+      isCancelled: () => boolean = () => !mountedRef.current,
+    ) => {
       if (reconcile && supportsSnapshotRef.current === false) {
         const legacy = await callRef.current<Device[][]>("devices");
-        if (mountedRef.current && !hasRevisionRef.current) {
+        if (!isCancelled() && !hasRevisionRef.current) {
           setSnapshot(fromLegacyDevices(legacy));
         }
         return;
@@ -95,7 +98,7 @@ export function useAudioDevices(
         "device_snapshot",
         reconcile ? { reconcile: true } : undefined,
       );
-      if (!mountedRef.current) return;
+      if (isCancelled()) return;
       if (isDeviceSnapshot(initial)) {
         applySnapshot(initial);
         return;
@@ -103,7 +106,7 @@ export function useAudioDevices(
       if (supportsSnapshotRef.current === true) return;
       supportsSnapshotRef.current = false;
       const legacy = await callRef.current<Device[][]>("devices");
-      if (mountedRef.current && !hasRevisionRef.current) {
+      if (!isCancelled() && !hasRevisionRef.current) {
         setSnapshot(fromLegacyDevices(legacy));
       }
     },
@@ -137,7 +140,7 @@ export function useAudioDevices(
       }
       if (disposed) return;
       try {
-        await loadSnapshot(false);
+        await loadSnapshot(false, () => disposed);
       } catch (err) {
         if (!disposed) onErrorRef.current?.(err);
       }

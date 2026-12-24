@@ -332,9 +332,9 @@ export default function App() {
     [cfgLoaded, setCfgLoaded] = useState(false),
     [data, setData] = useState<Snapshot>(),
     [dismissedDefaults, setDismissedDefaults] = useState<string[]>([]),
-    [movedDefaults, setMovedDefaults] = useState<[Device | null, Device | null]>(
-      [null, null],
-    ),
+    [movedDefaultIds, setMovedDefaultIds] = useState<
+      [string | null, string | null]
+    >([null, null]),
     [q, query] = useState(""),
     [find, setFind] = useState(""),
     [error, fail] = useState(""),
@@ -362,6 +362,7 @@ export default function App() {
     selection = useRef<HTMLDivElement>(null),
     actions = useRef<(i: number) => void>(() => {}),
     prevDefaultsRef = useRef<[string | null, string | null]>([null, null]),
+    initCheckedRef = useRef<[boolean, boolean]>([false, false]),
     dialogRef = useRef<HTMLDialogElement>(null);
   const {
     devices: dev,
@@ -800,56 +801,88 @@ export default function App() {
   useEffect(() => {
     if (!inSession) {
       prevDefaultsRef.current = [null, null];
+      initCheckedRef.current = [false, false];
       setDismissedDefaults((cur) => (cur.length ? [] : cur));
-      setMovedDefaults((cur) => (cur[0] || cur[1] ? [null, null] : cur));
+      setMovedDefaultIds((cur) => (cur[0] || cur[1] ? [null, null] : cur));
       return;
     }
-    const defaultsByChannel: [Device | null, Device | null] = [
-      defaultInput,
-      defaultOutput,
+    const defaultIds: [string | null, string | null] = [
+      defaultInputId,
+      defaultOutputId,
     ];
     const activeByChannel = [source0, source1];
     const savedByChannel = [cfg.mic, cfg.output];
     const prev = prevDefaultsRef.current;
-    setMovedDefaults((cur) => {
-      const next: [Device | null, Device | null] = [null, null];
-      for (let i = 0; i < 2; i++) {
-        const current = defaultsByChannel[i];
-        const currentId = current?.id ?? null;
-        const activeSource = activeByChannel[i];
-        const savedPref = savedByChannel[i];
-        if (prev[i] === null && currentId !== null) {
-          prev[i] = currentId;
-          if (
-            cfgLoaded &&
-            !savedPref &&
-            activeSource &&
-            current &&
-            current.id !== activeSource
-          ) {
-            next[i] = current;
+    const checked = initCheckedRef.current;
+    const nextPrev: [string | null, string | null] = [prev[0], prev[1]];
+    const nextChecked: [boolean, boolean] = [checked[0], checked[1]];
+    const updates: Array<"keep" | "clear" | string> = ["keep", "keep"];
+
+    for (let i = 0; i < 2; i++) {
+      const currentId = defaultIds[i];
+      const activeSource = activeByChannel[i];
+      const savedPref = savedByChannel[i];
+      if (prev[i] === null && currentId !== null) {
+        nextPrev[i] = currentId;
+        if (cfgLoaded && activeSource) {
+          if (!checked[i]) {
+            nextChecked[i] = true;
+            if (!savedPref && currentId !== activeSource) {
+              updates[i] = currentId;
+            }
+          } else if (currentId !== activeSource) {
+            updates[i] = currentId;
           }
-        } else if (currentId !== prev[i]) {
-          prev[i] = currentId;
-          if (current && activeSource && current.id !== activeSource) {
-            next[i] = current;
-          }
-        } else if (
-          current &&
-          activeSource &&
-          current.id !== activeSource &&
-          (cur[i]?.id === current.id || (cfgLoaded && !savedPref))
-        ) {
-          next[i] = current;
         }
+      } else if (currentId !== prev[i]) {
+        nextPrev[i] = currentId;
+        if (cfgLoaded && activeSource) {
+          nextChecked[i] = true;
+        }
+        if (currentId && activeSource && currentId !== activeSource) {
+          updates[i] = currentId;
+        } else {
+          updates[i] = "clear";
+        }
+      } else if (
+        !checked[i] &&
+        cfgLoaded &&
+        activeSource &&
+        currentId !== null
+      ) {
+        nextChecked[i] = true;
+        if (!savedPref && currentId !== activeSource) {
+          updates[i] = currentId;
+        }
+      } else if (
+        currentId === null ||
+        !activeSource ||
+        currentId === activeSource
+      ) {
+        updates[i] = "clear";
       }
-      return cur[0]?.id === next[0]?.id &&
-        cur[0]?.name === next[0]?.name &&
-        cur[1]?.id === next[1]?.id &&
-        cur[1]?.name === next[1]?.name
-        ? cur
-        : next;
-    });
+    }
+
+    prevDefaultsRef.current = nextPrev;
+    initCheckedRef.current = nextChecked;
+
+    if (updates[0] !== "keep" || updates[1] !== "keep") {
+      setMovedDefaultIds((cur) => {
+        const next: [string | null, string | null] = [
+          updates[0] === "keep"
+            ? cur[0]
+            : updates[0] === "clear"
+              ? null
+              : updates[0],
+          updates[1] === "keep"
+            ? cur[1]
+            : updates[1] === "clear"
+              ? null
+              : updates[1],
+        ];
+        return cur[0] === next[0] && cur[1] === next[1] ? cur : next;
+      });
+    }
   }, [
     inSession,
     defaultInputId,
@@ -863,17 +896,20 @@ export default function App() {
   const defaultNotices = inSession
     ? ([0, 1] as const)
         .map((channel) => {
-          const target = movedDefaults[channel];
+          const targetId = movedDefaultIds[channel];
           const activeSource = channel ? source1 : source0;
           if (
-            !target ||
+            !targetId ||
             !activeSource ||
-            target.id === activeSource ||
-            dismissedDefaults.includes(`${channel}:${target.id}`)
+            targetId === activeSource ||
+            dismissedDefaults.includes(`${channel}:${targetId}`)
           ) {
             return null;
           }
-          return { channel, device: target };
+          const target = dev[channel].find(
+            (d) => d.id === targetId && d.available !== false,
+          );
+          return target ? { channel, device: target } : null;
         })
         .filter((x): x is { channel: 0 | 1; device: Device } => x !== null)
     : [];
