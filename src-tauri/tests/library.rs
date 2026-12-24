@@ -1551,3 +1551,192 @@ fn versioned_paths_support_layout_v0_and_v1_reject_escapes_and_resolve_folders()
     }
     assert!(db.dir(m0).is_err());
 }
+
+#[test]
+fn historical_preview_batch_cancel_cross_drive_and_project_rename_preview() {
+    use meeting_assistant::organization::{
+        MeetingCoordinator, MoveFault, OrgChangeRequest, StoredSuggestionProvider,
+        batch_apply_with_progress, historical_preview, preview, project_rename_move_preview,
+    };
+    use meeting_assistant::project_schema::Audience;
+    use meeting_assistant::projects::{ProjectInput, StartOrgIntent};
+    use std::sync::atomic::AtomicBool;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = Library::open(temp.path().into()).unwrap();
+    let coord = MeetingCoordinator::new();
+    let phoenix = db
+        .save_project(&ProjectInput {
+            id: None,
+            name: "Phoenix".into(),
+            description: String::new(),
+            client: String::new(),
+            code: "PHX".into(),
+            color: String::new(),
+            default_audience: Audience::External,
+            terms: vec![],
+        })
+        .unwrap();
+
+    let t1 = chrono::DateTime::parse_from_rfc3339("2026-12-20T09:00:00+00:00").unwrap();
+    let t2 = chrono::DateTime::parse_from_rfc3339("2026-12-21T09:00:00+00:00").unwrap();
+    let m1 = db.reserve_with_intent(t1, &StartOrgIntent::default()).unwrap();
+    let m2 = db.reserve_with_intent(t2, &StartOrgIntent::default()).unwrap();
+    for m in [m1, m2] {
+        std::fs::write(db.dir(m).unwrap().join("Audio.wav"), b"RIFF0000WAVEfmt ").unwrap();
+        db.finish(m, 30_000, false).unwrap();
+        db.publish(
+            m,
+            &serde_json::json!([{"ms": 0, "speaker": "Me", "text": "Phoenix sync"}]),
+            false,
+        )
+        .unwrap();
+    }
+
+    // 1. Historical preview is read-only and all items default to selected = false.
+    let hist = historical_preview(&db, &coord, &StoredSuggestionProvider).unwrap();
+    assert_eq!(hist.len(), 2);
+    assert!(hist.iter().all(|item| !item.selected && item.eligible));
+
+    // 2. Batch apply with mid-batch cancellation leaves second meeting untouched.
+    let plan = preview(
+        &db,
+        &coord,
+        &[
+            OrgChangeRequest {
+                meeting_id: m1,
+                project_id: Some(Some(phoenix.id)),
+                meeting_type: Some("Daily Standup".into()),
+                audience: Some(Audience::External),
+                ..Default::default()
+            },
+            OrgChangeRequest {
+                meeting_id: m2,
+                project_id: Some(Some(phoenix.id)),
+                meeting_type: Some("Design Review".into()),
+                audience: Some(Audience::External),
+                ..Default::default()
+            },
+        ],
+        1000,
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let outcomes = batch_apply_with_progress(
+        &db,
+        &coord,
+        &plan.handle_id,
+        &[m1, m2],
+        &[],
+        false,
+        false,
+        "user",
+        &cancel,
+        1005,
+        |prog| {
+            if prog.completed == 1 {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(outcomes[0].status, "applied");
+    assert_eq!(outcomes[1].status, "cancelled");
+    assert!(db.dir(m1).unwrap().to_string_lossy().contains("Phoenix"));
+    assert!(db.dir(m2).unwrap().to_string_lossy().contains("2026-12-21"));
+
+    // 3. Cross-drive transfer verifies SHA-256 and retains original until confirmed.
+    let alt_root = temp.path().join("AltDriveRoot");
+    std::fs::create_dir(&alt_root).unwrap();
+    let orig_m2_dir = db.dir(m2).unwrap();
+    let xd_plan_bad = preview(
+        &db,
+        &coord,
+        &[OrgChangeRequest {
+            meeting_id: m2,
+            project_id: Some(Some(phoenix.id)),
+            meeting_type: Some("Design Review".into()),
+            audience: Some(Audience::External),
+            target_root: Some(alt_root.to_string_lossy().into_owned()),
+            ..Default::default()
+        }],
+        1100,
+    )
+    .unwrap();
+    assert!(xd_plan_bad.items[0].cross_drive);
+    coord.set_fault(MoveFault::CrossDriveChecksumMismatch);
+    let xd_fail = batch_apply_with_progress(
+        &db,
+        &coord,
+        &xd_plan_bad.handle_id,
+        &[m2],
+        &[],
+        true,
+        false,
+        "user",
+        &AtomicBool::new(false),
+        1105,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(xd_fail[0].status, "failed");
+    assert!(orig_m2_dir.exists());
+
+    let xd_plan_ok = preview(
+        &db,
+        &coord,
+        &[OrgChangeRequest {
+            meeting_id: m2,
+            project_id: Some(Some(phoenix.id)),
+            meeting_type: Some("Design Review".into()),
+            audience: Some(Audience::External),
+            target_root: Some(alt_root.to_string_lossy().into_owned()),
+            ..Default::default()
+        }],
+        1200,
+    )
+    .unwrap();
+    let xd_ok = batch_apply_with_progress(
+        &db,
+        &coord,
+        &xd_plan_ok.handle_id,
+        &[m2],
+        &[],
+        true,
+        false,
+        "user",
+        &AtomicBool::new(false),
+        1205,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(xd_ok[0].status, "applied");
+    assert!(xd_ok[0].needs_original_removal_confirm);
+    assert!(orig_m2_dir.exists(), "original must remain until explicitly confirmed");
+    assert!(db.dir(m2).unwrap().starts_with(&alt_root));
+
+    // 4. Project rename builds explicit move preview without auto-relocating.
+    let renamed = db
+        .save_project(&ProjectInput {
+            id: Some(phoenix.id),
+            name: "Phoenix Next".into(),
+            description: String::new(),
+            client: String::new(),
+            code: "PHX".into(),
+            color: String::new(),
+            default_audience: Audience::External,
+            terms: vec![],
+        })
+        .unwrap();
+    assert_eq!(renamed.folder_key, "Phoenix_Next");
+    let rename_plan = project_rename_move_preview(&db, &coord, phoenix.id, 1300).unwrap();
+    assert_eq!(rename_plan.items.len(), 2);
+    assert!(rename_plan
+        .items
+        .iter()
+        .all(|i| i.new_relative_path.starts_with("Phoenix_Next/")));
+    assert!(
+        db.dir(m1).unwrap().to_string_lossy().contains("Phoenix\\"),
+        "project rename must not auto-relocate existing folders"
+    );
+}

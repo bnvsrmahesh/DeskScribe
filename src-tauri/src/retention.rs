@@ -28,7 +28,19 @@ pub fn preview(db: &Library, days: u64, now: DateTime<Utc>) -> Result<Vec<Value>
     let cutoff = now - Duration::days(days as i64);
     let mut candidates = db.list("")?;
     candidates.retain(|m| {
-        m["state"] == "ready"
+        let org_state = m["org"]["organizationState"].as_str().unwrap_or("");
+        let has_active_move = m["id"]
+            .as_i64()
+            .and_then(|id| {
+                db.db
+                    .lock()
+                    .ok()
+                    .and_then(|c| crate::organization::has_active_movement_journal(&c, id).ok())
+            })
+            .unwrap_or(false);
+        !has_active_move
+            && !matches!(org_state, "moving" | "quarantined")
+            && m["state"] == "ready"
             && m["text"] == true
             && m["hasSpeech"] == true
             && m["failure"].as_str().unwrap_or("").is_empty()

@@ -591,6 +591,7 @@ impl Library {
         Ok(())
     }
     pub fn recover(&self) -> Result<()> {
+        crate::organization::reconcile_startup(self)?;
         let pending = {
             let db = self.connection()?;
             let mut q = db.prepare(
@@ -883,6 +884,23 @@ impl Library {
             "UPDATE meetings SET state=CASE WHEN state='archived' THEN 'archived' ELSE 'ready' END,progress=100,has_text=1,has_speech=? WHERE id=?",
             params![has_speech, id],
         )?;
+        if has_speech == 1 {
+            let settings = self.settings();
+            let model_key = settings["embeddingModel"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("lexical-only");
+            if let Some(input_key) = crate::project_jobs::compute_meeting_input_key(
+                &tx,
+                id,
+                &settings,
+                model_key,
+                crate::project_jobs::ALGO_VERSION,
+            )? {
+                let now_iso = chrono::Utc::now().to_rfc3339();
+                crate::project_jobs::enqueue_org_job_tx(&tx, id, "classify", &input_key, &now_iso)?;
+            }
+        }
         atomic(&dir.join("Transcript.json"), raw.as_bytes())?;
         atomic(&dir.join("Transcript.txt"), text.as_bytes())?;
         tx.commit()?;
@@ -905,6 +923,10 @@ impl Library {
         let dir = self.dir(id)?;
         let mut db = self.connection()?;
         let tx = db.transaction()?;
+        ensure!(
+            !crate::organization::has_active_movement_journal(&tx, id)?,
+            notice("Meeting has an unresolved or quarantined folder move.")
+        );
         let (state, opts_raw): (String, String) =
             tx.query_row("SELECT state,options FROM meetings WHERE id=?", [id], |r| {
                 Ok((r.get(0)?, r.get(1)?))
