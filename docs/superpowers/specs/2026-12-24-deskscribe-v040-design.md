@@ -61,7 +61,7 @@
   - `meeting_vectors(meeting_id FK CASCADE, version_id, section_idx, model_key, dimensions, vec BLOB, PRIMARY KEY(meeting_id, version_id, section_idx, model_key))`.
   - `project_vectors(project_id FK CASCADE, project_revision, section_kind, model_key, dimensions, vec BLOB, PRIMARY KEY(project_id, project_revision, section_kind, model_key))`.
   - `organization_jobs(id PK, meeting_id FK CASCADE, kind, input_key, status, attempts, next_attempt_at, lease_until, safe_error, UNIQUE(meeting_id, kind, input_key))` + `idx_org_jobs_due(status, next_attempt_at)`.
-  - `movement_journal(operation_id PK, meeting_id UNIQUE, expected_revision, root, old_relative_path, new_relative_path, prev_meta_json, next_meta_json, phase, created_at, updated_at)`.
+  - `movement_journal(operation_id PK, meeting_id, expected_revision, root, old_relative_path, new_relative_path, prev_meta_json, next_meta_json, phase, created_at, updated_at)` with **partial unique index** `idx_movement_active ON movement_journal(meeting_id) WHERE phase IN ('prepared','moved','quarantined')` so completed rows never block successive moves on the same meeting.
   - `organization_history(id PK, batch_id, meeting_id FK CASCADE, op_type, prev_meta_json, next_meta_json, confirmed_by, created_at, undone_at)`.
 - **Rules & Precedence:**
   - Three selection modes at start/detail: `Auto` (`project_locked=0`), `ExplicitProject(id)` (`project_locked=1`), `ExplicitUnassigned` (`primary_project_id=NULL, project_locked=1`).
@@ -87,7 +87,7 @@
 
 ### 3.4 Unit D (P1) — `project_jobs.rs`, `queue.rs`, `library.rs`
 - `Library::publish` commits a durable `organization_jobs` pending marker in the **same transaction** as the transcript version (`edited` or queued ready). Never classifies `[]`, annotation-only (`[Silence]`), or failed `finish_transcription_job` retries.
-- One dedicated bounded `organization_worker` claims leased jobs (`lease_until = now + 60s`), releases SQLite lock before embedding/NLP computation, checks `input_key` (`meeting_id:version_id:org_rev:catalog_rev:corrections_rev:model_key:algo_ver`) + field locks before writing `classification_results` or queueing auto-move.
+- One dedicated bounded `organization_worker` claims leased jobs (`lease_until = now + 60s` with active lease renewal heartbeat during long inference/reindexing batches so jobs > 60s are never duplicated or stolen), releases SQLite lock before embedding/NLP computation, checks `input_key` (`meeting_id:version_id:title_hash:org_rev:catalog_rev:history_rev:locks_rev:settings_hash:model_key:preproc_ver:algo_ver`) + field locks before writing `classification_results` or queueing auto-move.
 - Recording (`rt.active()`) and pending Whisper jobs (`paused between chunks/batches`) preempt background NLP cleanly. Failed NLP jobs retry up to 3 times with backoff cleanly without altering transcript/audio state.
 
 ### 3.5 Units E & F (P1 & P1.1) — `classification.rs`, `naming.rs`, `embeddings.rs`, `embedding_models.rs`
@@ -103,8 +103,8 @@
   - Default recommended production model is selected strictly **after** Unit G benchmarks on real latency/RAM/WER-proxy metrics — never hardcoded upfront.
 
 ### 3.6 Unit G (Evaluation) & Acceptance Gate
-- Deterministic synthetic benchmark suite (`classification_eval` binary / `scripts/benchmark-projects.mjs`): `>= 10` overlapping projects, `>= 120` varied transcripts (`train` for `H`, `dev` for weights/margins, held-out `test` split grouped by recurring series/later dates) across Indian English, Hinglish (Latin & Devanagari), acronyms, negative terms, conflicting projects, unknown/unfiled, short (30s) & hour-long meetings, clean vs ASR-noisy pairs.
-- Unlocks opt-in `Automatic folder filing` only if frozen held-out test achieves: `>= 100` automatic decisions, `>= 50%` coverage, `>= 98%` precision, and zero safety/integrity failures. Otherwise defaults to Suggestion mode cleanly and explains why Auto-file is locked.
+- Deterministic synthetic benchmark suite (`classification_eval` binary / `scripts/benchmark-projects.mjs`): **`>= 10–15` overlapping projects, `>= 500` varied transcripts** (`>= 150` `train/history` for `H`, `>= 100` `dev` for weights/margins/model choice, `>= 250` independent held-out `test` split grouped by series/later dates with zero leakage) across Indian English, Hinglish (Latin & Devanagari), acronyms, typos, negative terms, conflicting projects, unknown/unfiled, short (30s) & hour-long meetings, clean vs ASR-noisy pairs.
+- Unlocks opt-in `Automatic folder filing` **strictly per exact verified tuple `(model_key, algorithm_version, rules_mode, preprocessing_version)`** when that frozen held-out split achieves: `>= 100` automatic decisions, `>= 50%` coverage, `>= 98%` precision, and zero safety/integrity failures (never a global unlocked boolean). Otherwise defaults/reverts to Suggestion mode cleanly and explains why Auto-file is locked.
 
 ### 3.7 Unit H (UI & Brand Refinements Incorporated)
 - User-facing product title updated to **DeskScribe** across UI shell/labels/empty states while keeping `MeetingAssistant` identifier, executable name (`meeting-assistant.exe`), registry/autostart key compatibility, and `%LOCALAPPDATA%\MeetingAssistant`.
