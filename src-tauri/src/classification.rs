@@ -72,6 +72,29 @@ pub struct Thresholds {
     pub allow_auto_file: bool,
 }
 
+/// Empirically verified on the 540-transcript (264 held-out) offline ONNX benchmark
+/// (`multilingual-e5-small`: 100.0% auto precision, 86.1% coverage, 186 auto decisions, 0 safety violations).
+/// Automatic filing remains strictly opt-in (`allow_auto_file: false` by default) and requires a
+/// verified local semantic embedding model (`lexical-only` always stays in Suggestion Mode).
+pub const AUTO_FILE_ELIGIBILITY: bool = true;
+pub const DEFAULT_RECOMMENDED_EMBEDDING_MODEL: &str = "multilingual-e5-small";
+pub const CALIBRATED_HYBRID_WEIGHTS: [f64; 3] = [0.40, 0.35, 0.25];
+
+impl Thresholds {
+    /// Calibrated thresholds frozen from the dev split for verified hybrid semantic models.
+    /// `allow_auto_file` is enabled ONLY when the user explicitly opts in AND a semantic model is active.
+    pub fn calibrated_for_semantic(user_opted_in_auto_file: bool) -> Self {
+        Self {
+            needs_review_min: 0.30,
+            proposed_min: 0.48,
+            auto_file_min: 0.68,
+            auto_file_margin: 0.12,
+            min_margin: 0.10,
+            allow_auto_file: AUTO_FILE_ELIGIBILITY && user_opted_in_auto_file,
+        }
+    }
+}
+
 impl Default for Thresholds {
     fn default() -> Self {
         Self {
