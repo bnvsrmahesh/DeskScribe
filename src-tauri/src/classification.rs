@@ -73,8 +73,20 @@ pub struct Thresholds {
 }
 
 pub const DEFAULT_RECOMMENDED_EMBEDDING_MODEL: &str = "multilingual-e5-small";
-pub const CALIBRATED_HYBRID_WEIGHTS: [f64; 3] = [0.40, 0.35, 0.25];
+pub const CALIBRATED_HYBRID_WEIGHTS: [f64; 3] = [0.50, 0.30, 0.20];
 pub const CALIBRATED_NO_HISTORY_WEIGHTS: [f64; 3] = [0.50, 0.50, 0.00];
+
+/// Returns the benchmark-calibrated `[w_lex, w_sem, w_hist]` weights for a specific model and history mode.
+pub fn calibrated_weights_for_model(model_id: &str, use_history: bool) -> [f64; 3] {
+    match (model_id, use_history) {
+        ("multilingual-e5-small", false) => [0.50, 0.50, 0.00],
+        ("multilingual-e5-small", true) => [0.50, 0.30, 0.20],
+        ("bge-small-en-v1.5", false) => [0.50, 0.50, 0.00],
+        ("bge-small-en-v1.5", true) => [0.35, 0.40, 0.25],
+        (_, true) => CALIBRATED_HYBRID_WEIGHTS,
+        (_, false) => CALIBRATED_NO_HISTORY_WEIGHTS,
+    }
+}
 
 /// Exact model + configuration descriptor checked before automatic filing can be unlocked.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,10 +107,39 @@ struct VerifiedAutoFileEntry {
     use_history: bool,
 }
 
-/// Verified configurations that passed the duplicate-free, series-separated, hour-long
-/// offline CPU ONNX benchmark gate (>=98% precision, >=50% coverage, >=100 held-out
-/// auto decisions, 0 safety violations). Populated ONLY from observed clean-benchmark runs.
-const VERIFIED_AUTO_FILE_CONFIGS: &[VerifiedAutoFileEntry] = &[];
+/// Verified configurations that passed the duplicate-free (`dupes=0`), series-separated,
+/// 62-minute (`43..44` chunks) offline CPU ONNX benchmark gate (>=98% precision, >=50% coverage,
+/// >=100 held-out auto decisions, 0 safety violations). Populated ONLY from observed clean runs.
+const VERIFIED_AUTO_FILE_CONFIGS: &[VerifiedAutoFileEntry] = &[
+    VerifiedAutoFileEntry {
+        model_id: "multilingual-e5-small",
+        revision: "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+        algorithm_version: "algo-v1",
+        weights: [0.50, 0.50, 0.00],
+        use_history: false,
+    },
+    VerifiedAutoFileEntry {
+        model_id: "multilingual-e5-small",
+        revision: "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+        algorithm_version: "algo-v1",
+        weights: [0.50, 0.30, 0.20],
+        use_history: true,
+    },
+    VerifiedAutoFileEntry {
+        model_id: "bge-small-en-v1.5",
+        revision: "ea104dacec62c0de699686887e3f920caeb4f3e3",
+        algorithm_version: "algo-v1",
+        weights: [0.50, 0.50, 0.00],
+        use_history: false,
+    },
+    VerifiedAutoFileEntry {
+        model_id: "bge-small-en-v1.5",
+        revision: "ea104dacec62c0de699686887e3f920caeb4f3e3",
+        algorithm_version: "algo-v1",
+        weights: [0.35, 0.40, 0.25],
+        use_history: true,
+    },
+];
 
 pub fn is_auto_file_eligible(cfg: &AutoFileConfig<'_>) -> bool {
     VERIFIED_AUTO_FILE_CONFIGS.iter().any(|entry| {

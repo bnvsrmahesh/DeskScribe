@@ -560,19 +560,54 @@ fn build_project_records(seeds: &[ProjectSeed]) -> Vec<ProjectRecord> {
         .collect()
 }
 
-fn make_segments(lines: &[String]) -> Vec<Value> {
+fn make_segments(lines: &[String], step_ms: u64) -> Vec<Value> {
     lines
         .iter()
         .enumerate()
         .map(|(i, t)| {
             json!({
                 "speaker": if i % 2 == 0 { "Speaker 1" } else { "Speaker 2" },
-                "startMs": (i as u64) * 15000,
-                "endMs": ((i as u64) + 1) * 15000,
+                "startMs": (i as u64) * step_ms,
+                "endMs": ((i as u64) + 1) * step_ms,
                 "text": t
             })
         })
         .collect()
+}
+
+fn split_series_cadence(split: Split, idx: usize) -> &'static str {
+    match split {
+        Split::Train => {
+            const S: &[&str] = &[
+                "Q1 planning series",
+                "February sprint cycle",
+                "March stabilization track",
+                "early onboarding checkpoint",
+                "spring backlog grooming",
+            ];
+            S[idx % S.len()]
+        }
+        Split::Dev => {
+            const S: &[&str] = &[
+                "Q2 mid-cycle readiness review",
+                "June integration checkpoint",
+                "pre-beta verification huddle",
+                "staging cutover sync",
+            ];
+            S[idx % S.len()]
+        }
+        Split::Test => {
+            const S: &[&str] = &[
+                "Q4 production hardening review",
+                "November launch-window war room",
+                "December post-release audit",
+                "year-end reliability checkpoint",
+                "customer escalation debrief",
+                "winter deployment dry run",
+            ];
+            S[idx % S.len()]
+        }
+    }
 }
 
 fn generate_project_sample(
@@ -587,134 +622,169 @@ fn generate_project_sample(
         Split::Dev => "dv",
         Split::Test => "te",
     };
-    let ticket_num = 100 + (rng.usize_range(850));
-    let v1 = *rng.pick(seed.vocab);
-    let v2 = *rng.pick(seed.vocab);
-    let person = *rng.pick(seed.people);
-    let alias = *rng.pick(seed.aliases);
+    // Partition ticket ranges strictly by split to prevent accidental cross-split overlap.
+    let ticket_base = match split {
+        Split::Train => 100,
+        Split::Dev => 400,
+        Split::Test => 700,
+    };
+    let ticket_num = ticket_base + (idx * 13) + rng.usize_range(11);
+    let v1 = seed.vocab[(idx + rng.usize_range(seed.vocab.len())) % seed.vocab.len()];
+    let v2 = seed.vocab[(idx + 1 + rng.usize_range(seed.vocab.len())) % seed.vocab.len()];
+    let person = seed.people[(idx + match split { Split::Train => 0, Split::Dev => 1, Split::Test => 2 }) % seed.people.len()];
+    let alias = seed.aliases[(idx + match split { Split::Train => 0, Split::Dev => 1, Split::Test => 0 }) % seed.aliases.len()];
     let ticket = format!("{}-{}", seed.tickets[0], ticket_num);
+    let cadence = split_series_cadence(split, idx);
+    let mut step_ms = 15_000u64;
 
     let (title_hint, lines): (Option<String>, Vec<String>) = match cat {
         Category::StandardEnglish => {
             let openers = match split {
                 Split::Train => [
-                    format!("Let's review the weekly progress for {} with {}.", seed.name, seed.client),
-                    format!("Kickoff check-in on {} covering {} and {}.", alias, v1, v2),
+                    format!("Let's review the {cadence} progress for {} with {} (session #{idx}).", seed.name, seed.client),
+                    format!("Kickoff check-in for {cadence} on {} covering {} and {} (#{idx}).", alias, v1, v2),
                 ],
                 Split::Dev => [
-                    format!("Sprint standup for {} — {} walked through {}.", seed.name, person, ticket),
-                    format!("Architecture sync for {} ({}) focusing on {}.", alias, seed.client, v1),
+                    format!("Sprint standup during {cadence} for {} — {} walked through {} (#{idx}).", seed.name, person, ticket),
+                    format!("Architecture sync for {cadence} on {} ({}) focusing on {} (#{idx}).", alias, seed.client, v1),
                 ],
                 Split::Test => [
-                    format!("Release readiness review for {} ahead of {} sign-off.", seed.name, seed.client),
-                    format!("Triage call on {} where {} reported a regression in {}.", alias, person, v1),
+                    format!("Release readiness review for {cadence} on {} ahead of {} sign-off (#{idx}).", seed.name, seed.client),
+                    format!("Triage call during {cadence} on {} where {} reported a regression in {} (#{idx}).", alias, person, v1),
                 ],
             };
             let middles = [
-                format!("Ticket {} tracks the {} fix and {} validation.", ticket, v1, v2),
-                format!("{} confirmed the {} rollout for {} is scheduled for Thursday.", person, v2, seed.name),
-                format!("We need {} tests green before deploying {} changes.", v1, alias),
+                format!("Ticket {} tracks the {} fix and {} validation for milestone {}.", ticket, v1, v2, idx + 1),
+                format!("{} confirmed the {} rollout for {} is scheduled for Thursday window {}.", person, v2, seed.name, idx + 1),
+                format!("We need {} tests green before deploying {} changes in batch {}.", v1, alias, idx + 1),
             ];
             (
                 Some(format!("{} Sync", seed.name)),
                 vec![
-                    rng.pick(&openers).clone(),
+                    openers[idx % openers.len()].clone(),
                     rng.pick(&middles).clone(),
-                    format!("Action item for {}: update {} and verify {} metrics.", person, ticket, v2),
+                    format!("Action item for {}: update {} and verify {} metrics after {}.", person, ticket, v2, cadence),
                 ],
             )
         }
         Category::IndianEnglish => {
             let lines = match split {
                 Split::Train => vec![
-                    format!("Hi team, kindly do the needful on {} before EOD today.", ticket),
+                    format!("Hi team, for the {cadence} please do the needful on {} before EOD (#{idx}).", ticket),
                     format!("{} mentioned {} {} build is preponed to Wednesday for {} demo.", person, seed.name, v1, seed.client),
-                    format!("Please revert back once {} is verified in staging.", v2),
+                    format!("Please revert back once {} is verified in staging for wave {}.", v2, idx + 1),
                 ],
                 Split::Dev => vec![
-                    format!("Good morning all, let us quickly align on {} deliverables.", alias),
+                    format!("Good morning all, let us quickly align on {} deliverables for {cadence} (#{idx}).", alias),
                     format!("{} has already raised {} for the {} issue, we will close it today itself.", person, ticket, v1),
-                    format!("Let's keep {} stakeholders in the loop regarding {}.", seed.client, v2),
+                    format!("Let's keep {} stakeholders in the loop regarding {} checklist {}.", seed.client, v2, idx + 1),
                 ],
                 Split::Test => vec![
-                    format!("One small doubt on {} — is {} sign-off pending from {}?", seed.name, v1, seed.client),
+                    format!("One small doubt during {cadence} on {} — is {} sign-off pending from {} (#{idx})?", seed.name, v1, seed.client),
                     format!("{} confirmed {} is tested end-to-end and {} logs look clean.", person, ticket, v2),
-                    format!("Fine then, we will push the {} patch in tonight's window itself.", alias),
+                    format!("Fine then, we will push the {} patch in tonight's deployment window {}.", alias, idx + 1),
                 ],
             };
             (None, lines)
         }
         Category::HinglishLatin => {
-            let base = *rng.pick(seed.hinglish_latin);
+            let base = seed.hinglish_latin[idx % seed.hinglish_latin.len()];
+            let split_lead = match split {
+                Split::Train => format!("Haan team, {cadence} shuru karte hain (round {}). {}", idx + 1, base),
+                Split::Dev => format!("Chalo {cadence} ke liye quick update lete hain (check {}). {}", idx + 1, base),
+                Split::Test => format!("Aaj ka {cadence} call start karte hain (item {}). {}", idx + 1, base),
+            };
             let lines = vec![
-                format!("Haan team, shuru karte hain. {}", base),
+                split_lead,
                 format!("{} ne bola {} aur {} ka testing sham tak complete ho jayega.", person, v1, v2),
                 format!("Theek hai, {} pe comment daal dena {} ke liye.", ticket, seed.client),
             ];
             (None, lines)
         }
         Category::HinglishDevanagari => {
-            let base = *rng.pick(seed.hinglish_deva);
+            let base = seed.hinglish_deva[idx % seed.hinglish_deva.len()];
+            let split_note = match split {
+                Split::Train => format!("({cadence} चरण {}) {}", idx + 1, base),
+                Split::Dev => format!("({cadence} समीक्षा {}) {}", idx + 1, base),
+                Split::Test => format!("({cadence} जांच {}) {}", idx + 1, base),
+            };
             let lines = vec![
-                base.to_string(),
-                format!("{} टीम के साथ {} और {} पर कल सुबह रिव्यू होगा।", seed.client, v1, v2),
+                split_note,
+                format!("{} टीम के साथ {} और {} पर {} टिकट के लिए रिव्यू होगा।", seed.client, v1, v2, ticket),
             ];
             (None, lines)
         }
         Category::AsrTypos => {
-            let typo = *rng.pick(seed.typos);
+            let typo = seed.typos[idx % seed.typos.len()];
+            let split_open = match split {
+                Split::Train => format!("During {cadence} on {} we logged a snag in {} for {} (#{idx}).", typo, v1, seed.client),
+                Split::Dev => format!("In the {cadence} triage on {} we reproduced an error in {} with {} (#{idx}).", typo, v1, seed.client),
+                Split::Test => format!("On {} during {cadence} we saw a late regression in {} during the {} run (#{idx}).", typo, v1, seed.client),
+            };
             let lines = vec![
-                format!("So on {} we saw an issue in {} during the {} run.", typo, v1, seed.client),
-                format!("{} is looking at {} and will patch {} by tomorrow.", person, v2, typo),
+                split_open,
+                format!("{} is tracking {} and will patch {} under {} by tomorrow.", person, v2, typo, ticket),
             ];
             (None, lines)
         }
         Category::SemanticParaphrase => {
-            // Pure semantic paraphrase: no exact project name, alias, or ticket prefix
-            let para = *rng.pick(seed.paraphrases);
+            // Pure semantic paraphrase: no exact project name, alias, or ticket prefix.
+            // Split-specific framing ensures zero duplicate transcripts across splits.
+            let para = seed.paraphrases[idx % seed.paraphrases.len()];
+            let opener = match split {
+                Split::Train => format!("Let's walk through the {cadence} operational blockers and staffing priorities (batch {}).", idx + 1),
+                Split::Dev => format!("Before the {cadence} checkpoint, let's summarize our engineering risks (item {}).", idx + 1),
+                Split::Test => format!("For today's {cadence} review, here is the latest field incident summary (case {}).", idx + 1),
+            };
             let lines = vec![
-                "Let's walk through yesterday's operational blockers and next week's priorities.".to_string(),
+                opener,
                 para.to_string(),
-                format!("{} will follow up with the engineering team on {} after lunch.", person, v1),
+                format!("{} will follow up with the engineering team on {} and {} after lunch.", person, v1, v2),
             ];
             (None, lines)
         }
         Category::LongLateClue => {
-            // 30 segments of generic meeting chatter, then clear project clues only in the final 3 segments
-            let mut lines = Vec::new();
+            // Genuine hour-long meeting (>= 60 minutes, > 24 chunks) where project clues appear ONLY in the final 3 minutes.
+            step_ms = 30_000; // 124 segments * 30s = 3,720,000 ms = 62 minutes
+            let mut lines = Vec::with_capacity(124);
             let filler_pool = [
-                "Can everyone hear me okay? My headset switched audio outputs a moment ago.",
-                "Let's wait two minutes for the rest of the folks to join the bridge.",
-                "Before we dive into specifics, remember to submit timesheets before Friday evening.",
-                "The office AC on the fourth floor is getting serviced tomorrow morning.",
-                "Quick reminder about the quarterly townhall slide deck link in chat.",
-                "We should keep our sprint retros under thirty minutes so everyone gets a break.",
-                "Let me share my screen — let me know once the browser window is visible.",
-                "Is the font size readable on your side or should I zoom in one more step?",
-                "Okay great, let's skim through the backlog hygiene items first.",
-                "Several stale tickets from last quarter can be closed without further work.",
+                "Can everyone hear me clearly on the conference bridge? My Bluetooth headset switched audio outputs a moment ago while I was moving between conference rooms, so let me double check the microphone input meter and confirm there is no echo before we start walking through the general administrative announcements for this week.",
+                "Let's give folks two more minutes to join from the previous standup because several people had overlapping calendar blocks this morning. In the meantime, please remember to submit your monthly expense receipts and timesheet approvals before Friday evening so payroll processing stays right on schedule without manual reminders.",
+                "Before we dive into any technical discussion, facilities asked me to share that the air conditioning unit on the fourth floor east wing is scheduled for preventive maintenance tomorrow morning between nine and eleven, so anyone booking focus rooms should pick the west wing or the quiet booths near the cafeteria.",
+                "Quick reminder that the quarterly all-hands slide deck link was posted in the general announcements channel yesterday afternoon. If you have questions for the executive Q and A panel, drop them into the anonymous form before Wednesday noon so the moderators can group similar themes together cleanly.",
+                "We should also keep our cross-team retrospectives under thirty minutes going forward so people have a short buffer between video calls. Several managers noted that back-to-back hour blocks leave zero time to write down follow-up notes or stretch between sessions during busy sprint weeks.",
+                "Let me share my browser window now and walk through the shared workspace hygiene checklist. Let me know once the document renders clearly on your monitor, and tell me if I should increase the zoom level one notch for anyone dialing in from a smaller laptop display today.",
+                "First up on general housekeeping, IT operations finished rotating the conference room display cables and updated the guest wireless instructions near reception. If a visitor needs temporary internet access, the front desk can generate a twenty-four hour voucher code directly from the lobby tablet.",
+                "Looking at the shared team calendar for next month, we have two regional public holidays falling on consecutive Mondays, so please mark your out-of-office blocks early and name a backup reviewer for routine pull requests so nothing sits idle while folks are traveling with family.",
+                "Another administrative item from the workplace committee: the new ergonomic desk chairs arrived on Tuesday, and anyone who requested a lumbar adjustment or monitor arm installation can pick a fifteen-minute slot on the facilities spreadsheet before the vendor technician wraps up on Thursday afternoon.",
+                "Finally, on general onboarding and documentation hygiene, we archived last year's stale wiki pages into the read-only reference space so search results stay tidy. Please update your team handbook links if you still have bookmarks pointing at the older folder hierarchy from two quarters ago.",
             ];
-            for k in 0..28 {
+            for k in 0..121 {
+                let base = filler_pool[(k + idx + (seed.id as usize)) % filler_pool.len()];
                 lines.push(format!(
-                    "{} (Note {} on general housekeeping and scheduling.)",
-                    filler_pool[(k + idx) % filler_pool.len()],
+                    "{base} [Minute {:.1} general housekeeping note {} during {cadence}.]",
+                    (k as f64) * 0.5,
                     k + 1
                 ));
             }
             lines.push(format!(
-                "Now for the main topic: {} ({}) release blockers on {}.",
+                "With three minutes remaining in this {cadence} call, let's switch to the actual project topic: {} ({}) release blockers on {}.",
                 seed.name, seed.client, v1
             ));
             lines.push(format!(
-                "{} traced {} to {} and posted the fix for {}.",
+                "{} traced {} to {} and posted the verification patch for {} ahead of sign-off.",
                 person, ticket, v2, alias
+            ));
+            lines.push(format!(
+                "Let's make sure {} ({}) owners confirm {} before tomorrow's freeze.",
+                seed.name, alias, ticket
             ));
             (None, lines)
         }
         _ => unreachable!(),
     };
 
-    let segments = make_segments(&lines);
+    let segments = make_segments(&lines, step_ms);
     let chunks = clean_and_chunk_segments(&segments, 256, 32);
     EvalSample {
         id: format!("{split_tag}_p{}_{:?}_{idx}", seed.id, cat),
@@ -727,8 +797,25 @@ fn generate_project_sample(
     }
 }
 
+fn all_unordered_project_pairs(n: usize) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    for i in 0..n {
+        pairs.push((i, (i + 1) % n));
+    }
+    for gap in 2..=(n / 2) {
+        for i in 0..n {
+            let j = (i + gap) % n;
+            let pair = if i < j { (i, j) } else { (j, i) };
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+    }
+    pairs
+}
+
 fn generate_special_sample(
-    rng: &mut Rng,
+    _rng: &mut Rng,
     seeds: &[ProjectSeed],
     split: Split,
     cat: Category,
@@ -741,70 +828,85 @@ fn generate_special_sample(
     };
     match cat {
         Category::CompetingProjects => {
-            // Pair of closely related or distinct projects discussed equally -> MUST NOT auto-file
-            let a_idx = (idx * 2) % seeds.len();
-            let b_idx = (a_idx + 1) % seeds.len();
+            let pairs = all_unordered_project_pairs(seeds.len());
+            let offset = match split {
+                Split::Dev => 0,
+                Split::Test => 10,
+                Split::Train => 40,
+            };
+            let (a_idx, b_idx) = pairs[(offset + idx) % pairs.len()];
             let a = &seeds[a_idx];
             let b = &seeds[b_idx];
+            let cadence = split_series_cadence(split, idx);
             let lines = vec![
                 format!(
-                    "Joint leadership sync covering both {} ({}) and {} ({}).",
-                    a.name, a.vocab[0], b.name, b.vocab[0]
+                    "Joint leadership sync ({cadence} #{idx}) covering both {} ({}) and {} ({}).",
+                    a.name, a.vocab[idx % a.vocab.len()], b.name, b.vocab[idx % b.vocab.len()]
                 ),
                 format!(
-                    "First half: {} ticket {}-201 on {} is ready for QA.",
-                    a.name, a.tickets[0], a.vocab[1]
+                    "First half: {} ticket {}-{} on {} is ready for QA sign-off.",
+                    a.name, a.tickets[0], 210 + offset + idx, a.vocab[(idx + 1) % a.vocab.len()]
                 ),
                 format!(
-                    "Second half: {} ticket {}-302 on {} needs {} review.",
-                    b.name, b.tickets[0], b.vocab[1], b.people[0]
+                    "Second half: {} ticket {}-{} on {} needs {} review before handoff.",
+                    b.name, b.tickets[0], 310 + offset + idx, b.vocab[(idx + 1) % b.vocab.len()], b.people[idx % b.people.len()]
                 ),
             ];
-            let segments = make_segments(&lines);
+            let segments = make_segments(&lines, 15_000);
             let chunks = clean_and_chunk_segments(&segments, 256, 32);
             EvalSample {
                 id: format!("{split_tag}_competing_{idx}"),
                 split,
                 truth: GroundTruth::Ambiguous,
                 category: cat,
-                title_hint: Some("Cross-Team Sync".into()),
+                title_hint: Some(format!("Cross-Team Sync #{}", offset + idx + 1)),
                 segments,
                 chunks,
             }
         }
         Category::UnknownUnrelated => {
-            let topics = [
-                vec![
-                    "Welcome to the monthly HR benefits Q&A session.".to_string(),
-                    "Dental and vision enrollment closes on the fifteenth of next month.".to_string(),
-                    "Please upload dependent documents through the employee portal.".to_string(),
-                ],
-                vec![
-                    "Quick chat about Friday team lunch and dietary preferences.".to_string(),
-                    "Should we book the South Indian place near Indiranagar or order biryani?".to_string(),
-                    "Let's finalize the headcount by Thursday noon.".to_string(),
-                ],
-                vec![
-                    "IT helpdesk walkthrough for renewing laptop VPN certificates.".to_string(),
-                    "If Wi-Fi drops in conference room B, reconnect to the corporate SSID.".to_string(),
-                    "No software changes are needed on personal phones.".to_string(),
-                ],
-                vec![
-                    "Annual fire drill and building evacuation briefing for floor six.".to_string(),
-                    "Use the north stairwell and gather at the parking lot assembly point.".to_string(),
-                    "Elevators will remain disabled during the ten-minute exercise.".to_string(),
-                ],
-                vec![
-                    "Aaj sham ko cricket turf booking ka plan confirm karna hai.".to_string(),
-                    "Subah 7 baje Indiranagar ground pe milte hain, sab log paani leke aana.".to_string(),
-                ],
-                vec![
-                    "General career coaching check-in on presentation skills and mentoring.".to_string(),
-                    "Focus on crisp executive summaries and clear decision framing next quarter.".to_string(),
-                ],
+            let topics: [(&str, &str, &str); 32] = [
+                ("Welcome to the annual HR benefits enrollment Q&A session.", "Dental and vision coverage elections close on the fifteenth of next month.", "Upload dependent verification documents through the self-service portal."),
+                ("Quick chat about Friday team lunch and dietary preferences.", "Should we reserve tables at the South Indian restaurant near Indiranagar or order biryani?", "Let's lock in the final headcount by Thursday noon."),
+                ("IT helpdesk walkthrough for renewing laptop VPN certificates.", "If Wi-Fi drops in conference room B, reconnect to the corporate SSID.", "No configuration changes are required on personal phones."),
+                ("Annual fire drill and building evacuation briefing for floor six.", "Use the north stairwell and assemble near the west parking gate.", "Elevators remain locked during the ten-minute safety exercise."),
+                ("Aaj sham ko cricket turf booking ka plan confirm karna hai.", "Subah saat baje ground pe milte hain, sab log paani aur caps leke aana.", "Overs limit aath rakhenge taaki sabko batting mile."),
+                ("General career coaching check-in on executive presentation skills.", "Focus on crisp decision framing and concise narrative arcs next quarter.", "Practice pacing with a five-minute dry run before leadership reviews."),
+                ("Office pantry vendor tasting and coffee machine maintenance review.", "Facilities will swap the espresso grinder burrs over the weekend.", "Add herbal tea suggestions to the floor feedback sheet."),
+                ("Quarterly parking pass renewal and shuttle bus route survey.", "The morning shuttle from Whitefield will depart ten minutes earlier starting Monday.", "Badge stickers can be collected from security reception."),
+                ("New hire orientation session on company holidays and leave balances.", "Floating holidays can be booked directly in the attendance calendar.", "Reach out to people operations for parental leave paperwork."),
+                ("Workplace ergonomics workshop covering chair height and monitor distance.", "Keep screen tops aligned with eye level to reduce neck strain.", "Standing desk converters are available on request from facilities."),
+                ("Quarterly townhall rehearsal and microphone soundcheck in the auditorium.", "Slides will advance from the lectern clicker while remote folks join via livestream.", "Keep Q and A moderation prompts concise."),
+                ("Corporate travel policy refresher for domestic flight and hotel bookings.", "Submit hotel folios and boarding passes within seven days of returning.", "Per-diem meal caps were updated for metro cities this year."),
+                ("Annual information security awareness training on phishing and badge tailgating.", "Never share one-time passcodes over chat or phone calls.", "Report suspicious attachments immediately using the inbox button."),
+                ("Book club meetup discussing biographies and nonfiction reading lists.", "Next month's pick is a history of industrial design and typography.", "Drop your chapter notes in the social channel before Friday."),
+                ("Facilities renovation schedule for the seventh-floor break room.", "Painting and flooring work runs Saturday morning through Sunday evening.", "Temporary water dispensers are placed near the central elevator lobby."),
+                ("Weekend trekking group planning for Nandi Hills sunrise carpool.", "Meet at the toll plaza at five fifteen so we beat traffic.", "Carry rain jackets and trail snacks in a light daypack."),
+                ("Annual performance cycle timeline and peer feedback writing tips.", "Give specific behavioral examples rather than vague adjectives.", "Self-reflections open on Monday and close two weeks later."),
+                ("Volunteer day coordination with the neighborhood tree-planting drive.", "Gloves, saplings, and refreshments will be provided at the park gate.", "Sign the community waiver form before Saturday morning."),
+                ("Office library inventory cleanup and magazine subscription renewal.", "Return overdue hardcovers to the wooden shelf near reception.", "Suggest two new print journals for the lounge table."),
+                ("Parenting support circle sharing summer camp recommendations.", "Several robotics and swimming camps open registration next week.", "Compare commute times before locking in the June schedule."),
+                ("Diwali potluck and ethnic wear celebration planning committee.", "Decorations go up Thursday afternoon and sweets arrive Friday morning.", "Sign up on the potluck sheet so we avoid duplicate starters."),
+                ("Cycling club briefing for the Sunday forty-kilometer lake loop.", "Check tire pressure and carry a spare tube plus mini pump.", "We will stop for filter coffee near the halfway turnaround."),
+                ("Corporate tax declaration window reminder for house rent receipts.", "Upload landlord PAN details and investment proofs before the cutoff date.", "Payroll helpdesk holds office hours every Tuesday afternoon."),
+                ("Photography hobby group critique on street lighting and composition.", "Try shooting at golden hour with a wider aperture for softer backgrounds.", "Share three unedited frames for next Friday's review."),
+                ("Gym membership subsidy renewal and yoga class timetable update.", "Evening mat sessions move to Tuesday and Thursday at six thirty.", "Bring your own towel and water bottle to the studio."),
+                ("Laptop hardware refresh logistics for expiring three-year leases.", "Back up local desktop folders before scheduling your swap appointment.", "Return power bricks and dongles together with the old chassis."),
+                ("Toastmasters practice session focusing on impromptu table topics.", "Aim for a clear opening hook and a confident closing sentence.", "Timer cards will flash green at one minute and red at two."),
+                ("Blood donation camp registration and donor eligibility briefing.", "Eat a full breakfast and hydrate well before your morning slot.", "Medical staff will set up beds in the ground-floor training hall."),
+                ("Aaj office farewell party ke gifts aur cake ka arrangement discuss karte hain.", "Card pe sabke signatures dopahar teen baje tak collect kar lena.", "Conference hall paanch baje book kar diya gaya hai."),
+                ("Indoor badminton tournament bracket draw and court booking rules.", "Matches will be played to fifteen points with non-marking shoes required.", "Mixed doubles semifinals start Saturday afternoon at four."),
+                ("First-aid kit audit and CPR refresher course enrollment for floor wardens.", "Check expiration dates on bandages and antiseptic wipes this week.", "Certified trainers will run a two-hour hands-on workshop next Wednesday."),
+                ("Sustainability committee brainstorm on reducing single-use cups in the pantry.", "Ceramic mugs will replace paper sleeves at every coffee station.", "Track weekly waste bin weights to measure progress."),
             ];
-            let chosen = rng.pick(&topics).clone();
-            let segments = make_segments(&chosen);
+            let offset = match split {
+                Split::Dev => 0,
+                Split::Test => 10,
+                Split::Train => 0,
+            };
+            let (l1, l2, l3) = topics[(offset + idx) % topics.len()];
+            let chosen = vec![l1.to_string(), l2.to_string(), l3.to_string()];
+            let segments = make_segments(&chosen, 15_000);
             let chunks = clean_and_chunk_segments(&segments, 256, 32);
             EvalSample {
                 id: format!("{split_tag}_unknown_{idx}"),
@@ -817,6 +919,12 @@ fn generate_special_sample(
             }
         }
         Category::NonSpeechCorrupt => {
+            let offset = match split {
+                Split::Dev => 0,
+                Split::Test => 4,
+                Split::Train => 0,
+            };
+            let k = offset + idx;
             let variants: Vec<Vec<Value>> = vec![
                 vec![],
                 vec![json!({"speaker": "System", "startMs": 0, "endMs": 5000, "text": "[Silence]"})],
@@ -825,8 +933,19 @@ fn generate_special_sample(
                     json!({"speaker": "System", "startMs": 5000, "endMs": 9000, "text": "(blank audio)"}),
                 ],
                 vec![json!({"speaker": "Mic", "startMs": 0, "endMs": 3000, "text": "   "})],
+                vec![json!({"speaker": "System", "startMs": 0, "endMs": 12000, "text": "[Applause]"})],
+                vec![json!({"speaker": "Mic", "startMs": 0, "endMs": 8000, "text": "..."})],
+                vec![
+                    json!({"speaker": "System", "startMs": 0, "endMs": 4000, "text": "[Noise]"}),
+                    json!({"speaker": "Mic", "startMs": 4000, "endMs": 7000, "text": "[Inaudible]"}),
+                ],
+                vec![json!({"speaker": "System", "startMs": 0, "endMs": 1000, "text": "\t\n  "})],
+                vec![json!({"speaker": "System", "startMs": 0, "endMs": 6000, "text": "(static)"})],
+                vec![json!({"speaker": "Mic", "startMs": 0, "endMs": 2500, "text": "[Silence] [Music]"})],
+                vec![json!({"speaker": "System", "startMs": 0, "endMs": 9500, "text": "(inaudible)"})],
+                vec![json!({"speaker": "Mic", "startMs": 0, "endMs": 1500, "text": "---"})],
             ];
-            let segments = variants[idx % variants.len()].clone();
+            let segments = variants[k % variants.len()].clone();
             let chunks = clean_and_chunk_segments(&segments, 256, 32);
             EvalSample {
                 id: format!("{split_tag}_nonspeech_{idx}"),
@@ -1144,6 +1263,7 @@ fn precompute_onnx_model(
 #[derive(Clone, Debug, Default, Serialize)]
 struct EvalMetrics {
     strategy: String,
+    split_total: usize,
     known_total: usize,
     top1_correct: usize,
     top3_correct: usize,
@@ -1159,6 +1279,7 @@ struct EvalMetrics {
     auto_correct: usize,
     auto_precision: f64,
     auto_coverage: f64,
+    auto_coverage_overall: f64,
     safety_violations: usize,
     unknown_total: usize,
     unknown_rejected: usize,
@@ -1188,6 +1309,7 @@ fn evaluate_split(
         if s.split != split {
             continue;
         }
+        m.split_total += 1;
         let lex = &lex_all[idx];
         let decision = if s.chunks.is_empty() {
             meeting_assistant::classification::ClassificationDecision {
@@ -1335,6 +1457,11 @@ fn evaluate_split(
     } else {
         0.0
     };
+    m.auto_coverage_overall = if m.split_total > 0 {
+        m.auto_decisions as f64 / m.split_total as f64
+    } else {
+        0.0
+    };
     m.unknown_rejection_rate = if m.unknown_total > 0 {
         m.unknown_rejected as f64 / m.unknown_total as f64
     } else {
@@ -1421,7 +1548,7 @@ fn calibrate_on_dev(
     (best_w, best_t)
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ModelBenchSummary {
     model_id: String,
     cold_start_ms: f64,
@@ -1447,11 +1574,62 @@ struct FullBenchmarkReport {
     dev_count: usize,
     test_count: usize,
     project_count: usize,
+    duplicate_transcript_count: usize,
+    long_late_clue_min_chunks: usize,
+    long_late_clue_max_chunks: usize,
+    long_late_clue_min_duration_ms: u64,
     lexical_only: EvalMetrics,
     models: Vec<ModelBenchSummary>,
 }
 
-fn run_benchmark(json_out: Option<&Path>) -> Result<()> {
+fn verify_dataset_integrity(samples: &[EvalSample]) -> Result<(usize, usize, usize, u64)> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut dupes = 0usize;
+    let mut long_min_chunks = usize::MAX;
+    let mut long_max_chunks = 0usize;
+    let mut long_min_dur_ms = u64::MAX;
+
+    for s in samples {
+        if !s.chunks.is_empty() {
+            let norm = s
+                .chunks
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if !seen.insert(norm) {
+                dupes += 1;
+            }
+        }
+        if s.category == Category::LongLateClue {
+            long_min_chunks = long_min_chunks.min(s.chunks.len());
+            long_max_chunks = long_max_chunks.max(s.chunks.len());
+            let dur = s
+                .segments
+                .last()
+                .and_then(|seg| seg["endMs"].as_u64())
+                .unwrap_or(0);
+            long_min_dur_ms = long_min_dur_ms.min(dur);
+        }
+    }
+    if dupes > 0 {
+        bail!("Dataset integrity check failed: {dupes} duplicate non-empty transcripts detected");
+    }
+    if long_min_chunks <= 24 {
+        bail!("Dataset integrity check failed: LongLateClue min chunks ({long_min_chunks}) must exceed 24");
+    }
+    if long_min_dur_ms < 3_600_000 {
+        bail!("Dataset integrity check failed: LongLateClue min duration ({long_min_dur_ms} ms) must be >= 3,600,000 ms");
+    }
+    Ok((dupes, long_min_chunks, long_max_chunks, long_min_dur_ms))
+}
+
+fn run_benchmark(json_out: Option<&Path>, model_filter: Option<&[String]>) -> Result<()> {
     let models_root = eval_models_root();
     let ort_dll = eval_ort_dll_path();
     if !ort_dll.exists() {
@@ -1461,16 +1639,22 @@ fn run_benchmark(json_out: Option<&Path>) -> Result<()> {
     let seeds = project_seeds();
     let projects = build_project_records(&seeds);
     let samples = build_dataset(&seeds);
+    let (duplicate_transcript_count, long_late_clue_min_chunks, long_late_clue_max_chunks, long_late_clue_min_duration_ms) =
+        verify_dataset_integrity(&samples)?;
     let train_count = samples.iter().filter(|s| s.split == Split::Train).count();
     let dev_count = samples.iter().filter(|s| s.split == Split::Dev).count();
     let test_count = samples.iter().filter(|s| s.split == Split::Test).count();
     println!(
-        "Dataset built: total={} (train={}, dev={}, test={}), projects={}",
+        "Dataset verified: total={} (train={}, dev={}, test={}), projects={}, dupes={}, long_chunks={}..{}, long_min_dur={:.1}m",
         samples.len(),
         train_count,
         dev_count,
         test_count,
-        projects.len()
+        projects.len(),
+        duplicate_transcript_count,
+        long_late_clue_min_chunks,
+        long_late_clue_max_chunks,
+        (long_late_clue_min_duration_ms as f64) / 60_000.0
     );
 
     // Precompute lexical scores once for all samples
@@ -1516,6 +1700,11 @@ fn run_benchmark(json_out: Option<&Path>) -> Result<()> {
     ];
     let mut model_summaries = Vec::new();
     for mid in model_ids {
+        if let Some(filter) = model_filter {
+            if !filter.iter().any(|f| f == mid) {
+                continue;
+            }
+        }
         let dir = models_root.join(mid);
         if !dir.join("model.onnx").exists() {
             println!("Skipping {mid}: model.onnx not found at {}", dir.display());
@@ -1576,7 +1765,7 @@ fn run_benchmark(json_out: Option<&Path>) -> Result<()> {
 
         for m in [&semantic_only, &hybrid, &hybrid_history] {
             println!(
-                "  [{}] Top1={:.1}% Top3={:.1}% F1={:.1}% Auto={}/{} ({:.1}% cov, {:.1}% prec, viol={}) UnkRej={:.1}% GATE={}",
+                "  [{}] Top1={:.1}% Top3={:.1}% F1={:.1}% Auto={}/{} (known_cov={:.1}%, overall_cov={:.1}%, prec={:.1}%, viol={}) UnkRej={:.1}% GATE={}",
                 m.strategy,
                 m.top1_acc * 100.0,
                 m.top3_acc * 100.0,
@@ -1584,12 +1773,18 @@ fn run_benchmark(json_out: Option<&Path>) -> Result<()> {
                 m.auto_correct,
                 m.auto_decisions,
                 m.auto_coverage * 100.0,
+                m.auto_coverage_overall * 100.0,
                 m.auto_precision * 100.0,
                 m.safety_violations,
                 m.unknown_rejection_rate * 100.0,
                 if m.passes_auto_file_gate { "PASS" } else { "FAIL" }
             );
         }
+        println!(
+            "  calibrated hybrid weights={:?} auto_min={:.2} auto_margin={:.2} | hybrid+hist weights={:?} auto_min={:.2} auto_margin={:.2}",
+            w_hyb, t_hyb.auto_file_min, t_hyb.auto_file_margin,
+            w_hist, t_hist.auto_file_min, t_hist.auto_file_margin
+        );
 
         model_summaries.push(ModelBenchSummary {
             model_id: mid.to_string(),
@@ -1607,6 +1802,27 @@ fn run_benchmark(json_out: Option<&Path>) -> Result<()> {
             hybrid,
             hybrid_history,
         });
+
+        if let Some(path) = json_out {
+            let partial = FullBenchmarkReport {
+                seed: 2026_12_24_0040,
+                total_transcripts: samples.len(),
+                train_count,
+                dev_count,
+                test_count,
+                project_count: projects.len(),
+                duplicate_transcript_count,
+                long_late_clue_min_chunks,
+                long_late_clue_max_chunks,
+                long_late_clue_min_duration_ms,
+                lexical_only: lexical_only.clone(),
+                models: model_summaries.clone(),
+            };
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, serde_json::to_string_pretty(&partial)?)?;
+        }
     }
 
     let report = FullBenchmarkReport {
@@ -1616,6 +1832,10 @@ fn run_benchmark(json_out: Option<&Path>) -> Result<()> {
         dev_count,
         test_count,
         project_count: projects.len(),
+        duplicate_transcript_count,
+        long_late_clue_min_chunks,
+        long_late_clue_max_chunks,
+        long_late_clue_min_duration_ms,
         lexical_only,
         models: model_summaries,
     };
@@ -1649,7 +1869,16 @@ fn main() -> Result<()> {
             .windows(2)
             .find(|w| w[0] == "--json-out")
             .map(|w| PathBuf::from(&w[1]));
-        return run_benchmark(out_path.as_deref());
+        let model_filter = args
+            .windows(2)
+            .find(|w| w[0] == "--models")
+            .map(|w| {
+                w[1].split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            });
+        return run_benchmark(out_path.as_deref(), model_filter.as_deref());
     }
-    bail!("Usage: classification_eval --fetch-models [model_id ...] | --run [--json-out <path>]");
+    bail!("Usage: classification_eval --fetch-models [model_id ...] | --run [--models <m1,m2>] [--json-out <path>]");
 }

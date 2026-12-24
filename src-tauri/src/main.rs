@@ -3,9 +3,9 @@ use anyhow::{Result, ensure};
 use meeting_assistant::{
     audio::Command,
     classification::{
-        AutoFileConfig, CALIBRATED_HYBRID_WEIGHTS, CALIBRATED_NO_HISTORY_WEIGHTS,
-        ClassificationDecision, DEFAULT_RECOMMENDED_EMBEDDING_MODEL, LexicalSuggestionEngine,
-        SuggestionProvider, Thresholds, TranscriptChunk, is_auto_file_eligible,
+        AutoFileConfig, ClassificationDecision, DEFAULT_RECOMMENDED_EMBEDDING_MODEL,
+        LexicalSuggestionEngine, SuggestionProvider, Thresholds, TranscriptChunk,
+        calibrated_weights_for_model, is_auto_file_eligible,
     },
     control_lock,
     device_monitor::{self, DeviceMonitor},
@@ -154,11 +154,7 @@ impl SuggestionProvider for DesktopSuggestionEngine {
             )
             .unwrap_or_default();
             let use_history = !history.is_empty();
-            let weights = if use_history {
-                CALIBRATED_HYBRID_WEIGHTS
-            } else {
-                CALIBRATED_NO_HISTORY_WEIGHTS
-            };
+            let weights = calibrated_weights_for_model(&desc.model_id, use_history);
             let revision = embedding_models::find_spec(&desc.model_id)
                 .map(|s| s.revision)
                 .unwrap_or("");
@@ -936,14 +932,14 @@ fn inner(app: &AppHandle, action: &str, args: Value) -> Result<Value> {
                         model_id: spec.id,
                         revision: spec.revision,
                         algorithm_version: project_jobs::ALGO_VERSION,
-                        weights: CALIBRATED_NO_HISTORY_WEIGHTS,
+                        weights: calibrated_weights_for_model(spec.id, false),
                         use_history: false,
                     });
                     let eligible_hist = is_auto_file_eligible(&AutoFileConfig {
                         model_id: spec.id,
                         revision: spec.revision,
                         algorithm_version: project_jobs::ALGO_VERSION,
-                        weights: CALIBRATED_HYBRID_WEIGHTS,
+                        weights: calibrated_weights_for_model(spec.id, true),
                         use_history: true,
                     });
                     let model_auto_eligible = installed && (eligible_no_hist || eligible_hist);

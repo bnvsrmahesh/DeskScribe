@@ -426,7 +426,56 @@ fn blocker_7_and_9_historical_centroids_learning_controls_and_model_specific_eli
         model_id: "multilingual-e5-small",
         revision: "unverified-rev",
         algorithm_version: ALGO_VERSION,
-        weights: CALIBRATED_HYBRID_WEIGHTS,
+        weights: [0.50, 0.30, 0.20],
         use_history: true,
     }));
+    assert!(!is_auto_file_eligible(&AutoFileConfig {
+        model_id: "multilingual-e5-small",
+        revision: "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+        algorithm_version: "algo-v2-unverified",
+        weights: [0.50, 0.30, 0.20],
+        use_history: true,
+    }));
+    assert!(!is_auto_file_eligible(&AutoFileConfig {
+        model_id: "multilingual-e5-small",
+        revision: "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+        algorithm_version: ALGO_VERSION,
+        weights: [0.40, 0.35, 0.25], // wrong/uncalibrated weights
+        use_history: true,
+    }));
+    assert!(!is_auto_file_eligible(&AutoFileConfig {
+        model_id: "multilingual-e5-base",
+        revision: "cea84a7cfcd78e04bc1ef6c7182a06fc72a22fbb",
+        algorithm_version: ALGO_VERSION,
+        weights: [0.50, 0.50, 0.00],
+        use_history: false,
+    }));
+
+    // Verified clean-benchmark configs MUST unlock only when user explicitly opts in.
+    let e5_small_hist = AutoFileConfig {
+        model_id: "multilingual-e5-small",
+        revision: "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+        algorithm_version: ALGO_VERSION,
+        weights: meeting_assistant::classification::calibrated_weights_for_model(
+            "multilingual-e5-small",
+            true,
+        ),
+        use_history: true,
+    };
+    assert!(is_auto_file_eligible(&e5_small_hist));
+    assert!(!Thresholds::calibrated_for_config(&e5_small_hist, false).allow_auto_file);
+    assert!(Thresholds::calibrated_for_config(&e5_small_hist, true).allow_auto_file);
+
+    let bge_hist = AutoFileConfig {
+        model_id: "bge-small-en-v1.5",
+        revision: "ea104dacec62c0de699686887e3f920caeb4f3e3",
+        algorithm_version: ALGO_VERSION,
+        weights: meeting_assistant::classification::calibrated_weights_for_model(
+            "bge-small-en-v1.5",
+            true,
+        ),
+        use_history: true,
+    };
+    assert!(is_auto_file_eligible(&bge_hist));
+    assert!(Thresholds::calibrated_for_config(&bge_hist, true).allow_auto_file);
 }
