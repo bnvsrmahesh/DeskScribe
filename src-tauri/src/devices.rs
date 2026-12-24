@@ -1,3 +1,4 @@
+use crate::device_monitor::DeviceEndpoint;
 use crate::timeline::Clock;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -11,8 +12,19 @@ use std::{
     time::Duration,
 };
 use wasapi::*;
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 pub type Sources = [String; 2];
+
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { deinitialize() };
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -57,28 +69,48 @@ pub fn check_sources(shown: &Sources, actual: &Sources, single: bool) -> Result<
     );
     Ok(())
 }
-pub fn devices() -> Result<Value> {
-    thread::spawn(|| -> Result<Value> {
-        initialize_mta().ok()?;
-        let e = DeviceEnumerator::new()?;
-        let mut lists = vec![];
-        for direction in [Direction::Capture, Direction::Render] {
-            let default = e
-                .get_default_device(direction)
-                .and_then(|x| x.get_id())
-                .unwrap_or_default();
-            let c = e.get_device_collection(direction)?;
-            let mut list = vec![];
-            for i in 0..c.get_nbr_devices()? {
-                if let Ok(d) = c.get_device_at_index(i) {
-                    if let (Ok(id), Ok(name)) = (d.get_id(), d.get_friendlyname()) {
-                        list.push(json!({"id":id,"name":name,"default":default==id}))
-                    }
+pub fn enumerate_pair() -> Result<(Vec<DeviceEndpoint>, Vec<DeviceEndpoint>)> {
+    let hr = initialize_mta();
+    if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+        hr.ok()?;
+    }
+    let _com = ComGuard(hr.is_ok());
+    let e = DeviceEnumerator::new()?;
+    let mut pairs = [Vec::new(), Vec::new()];
+    for (idx, direction) in [Direction::Capture, Direction::Render].into_iter().enumerate() {
+        let default = e
+            .get_default_device(direction)
+            .and_then(|x| x.get_id())
+            .unwrap_or_default();
+        let c = e.get_device_collection(direction)?;
+        let mut list = Vec::new();
+        for i in 0..c.get_nbr_devices()? {
+            if let Ok(d) = c.get_device_at_index(i) {
+                if let (Ok(id), Ok(name)) = (d.get_id(), d.get_friendlyname()) {
+                    list.push(DeviceEndpoint {
+                        default: default == id,
+                        id,
+                        name,
+                        available: true,
+                    });
                 }
             }
-            lists.push(list)
         }
-        Ok(json!(lists))
+        pairs[idx] = list;
+    }
+    let [inputs, outputs] = pairs;
+    Ok((inputs, outputs))
+}
+
+pub fn devices() -> Result<Value> {
+    thread::spawn(|| -> Result<Value> {
+        let (inputs, outputs) = enumerate_pair()?;
+        let map_list = |list: Vec<DeviceEndpoint>| -> Vec<Value> {
+            list.into_iter()
+                .map(|d| json!({"id": d.id, "name": d.name, "default": d.default}))
+                .collect()
+        };
+        Ok(json!([map_list(inputs), map_list(outputs)]))
     })
     .join()
     .map_err(|_| anyhow::anyhow!("Enumeration failed"))?

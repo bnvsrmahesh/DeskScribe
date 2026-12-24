@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod device_monitor;
 pub mod devices;
 pub mod jobs;
 pub mod library;
