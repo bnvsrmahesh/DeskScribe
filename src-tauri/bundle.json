@@ -2,7 +2,8 @@
   "bundle": {
     "resources": {
       "target/release/worker.exe": "worker.exe",
-      "target/redist/*.dll": ""
+      "target/redist/*.dll": "",
+      "target/runtime/onnxruntime.dll": "onnxruntime.dll"
     },
     "windows": {"nsis":{"compression":"none"}}
   }
