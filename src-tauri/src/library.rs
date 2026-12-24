@@ -970,6 +970,15 @@ impl Library {
                 );
             }
         }
+        let has_active_move: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM movement_journal WHERE meeting_id = ?1 AND phase IN ('prepared','moved','quarantined'))",
+            [id],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            !has_active_move,
+            "Meeting has an active or quarantined folder move; resolve it before deleting."
+        );
         ensure!(state != "working" && (state != "recording" || discard));
         let manifest = dir.join("Metadata.json");
         let owned = manifest.try_exists()?;
@@ -1037,6 +1046,10 @@ impl Library {
                 }
             }
             db.execute("DELETE FROM meetings WHERE id=?", [id])?;
+            db.execute(
+                "DELETE FROM movement_journal WHERE meeting_id=?1 AND phase IN ('committed','rolled_back')",
+                [id],
+            )?;
             self.bump();
             let _ = fs::remove_dir(dir);
         }

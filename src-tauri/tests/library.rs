@@ -1555,7 +1555,7 @@ fn versioned_paths_support_layout_v0_and_v1_reject_escapes_and_resolve_folders()
 #[test]
 fn historical_preview_batch_cancel_cross_drive_and_project_rename_preview() {
     use meeting_assistant::organization::{
-        MeetingCoordinator, MoveFault, OrgChangeRequest, StoredSuggestionProvider,
+        FieldPatch, MeetingCoordinator, MoveFault, OrgChangeRequest, StoredSuggestionProvider,
         batch_apply_with_progress, historical_preview, preview, project_rename_move_preview,
     };
     use meeting_assistant::project_schema::Audience;
@@ -1605,14 +1605,14 @@ fn historical_preview_batch_cancel_cross_drive_and_project_rename_preview() {
         &[
             OrgChangeRequest {
                 meeting_id: m1,
-                project_id: Some(Some(phoenix.id)),
+                project_id: FieldPatch::set(phoenix.id),
                 meeting_type: Some("Daily Standup".into()),
                 audience: Some(Audience::External),
                 ..Default::default()
             },
             OrgChangeRequest {
                 meeting_id: m2,
-                project_id: Some(Some(phoenix.id)),
+                project_id: FieldPatch::set(phoenix.id),
                 meeting_type: Some("Design Review".into()),
                 audience: Some(Audience::External),
                 ..Default::default()
@@ -1654,7 +1654,7 @@ fn historical_preview_batch_cancel_cross_drive_and_project_rename_preview() {
         &coord,
         &[OrgChangeRequest {
             meeting_id: m2,
-            project_id: Some(Some(phoenix.id)),
+            project_id: FieldPatch::set(phoenix.id),
             meeting_type: Some("Design Review".into()),
             audience: Some(Audience::External),
             target_root: Some(alt_root.to_string_lossy().into_owned()),
@@ -1687,7 +1687,7 @@ fn historical_preview_batch_cancel_cross_drive_and_project_rename_preview() {
         &coord,
         &[OrgChangeRequest {
             meeting_id: m2,
-            project_id: Some(Some(phoenix.id)),
+            project_id: FieldPatch::set(phoenix.id),
             meeting_type: Some("Design Review".into()),
             audience: Some(Audience::External),
             target_root: Some(alt_root.to_string_lossy().into_owned()),

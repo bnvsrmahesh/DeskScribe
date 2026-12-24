@@ -5,7 +5,7 @@ use meeting_assistant::{
     },
     library::Library,
     organization::{
-        MeetingCoordinator, OrgChangeRequest, QuarantineResolution, StoredSuggestionProvider,
+        FieldPatch, MeetingCoordinator, OrgChangeRequest, QuarantineResolution, StoredSuggestionProvider,
         batch_apply_with_progress, historical_preview, preview,
         resolve_quarantine, undo,
     },
@@ -75,7 +75,7 @@ fn critical_1_empty_selection_moves_zero_meetings() {
         &coord,
         &[OrgChangeRequest {
             meeting_id: id,
-            project_id: Some(Some(phoenix)),
+            project_id: FieldPatch::set(phoenix),
             meeting_type: Some("Daily Standup".into()),
             ..Default::default()
         }],
@@ -124,7 +124,7 @@ fn critical_2_overrides_cannot_diverge_metadata_from_physical_folder() {
         &coord,
         &[OrgChangeRequest {
             meeting_id: id,
-            project_id: Some(Some(phoenix)),
+            project_id: FieldPatch::set(phoenix),
             meeting_type: Some("Daily Standup".into()),
             ..Default::default()
         }],
@@ -134,7 +134,7 @@ fn critical_2_overrides_cannot_diverge_metadata_from_physical_folder() {
 
     let overrides = vec![OrgChangeRequest {
         meeting_id: id,
-        project_id: Some(Some(atlas)),
+        project_id: FieldPatch::set(atlas),
         meeting_type: Some("Design Review".into()),
         ..Default::default()
     }];
@@ -197,7 +197,7 @@ fn critical_3_manual_rename_invalidates_stale_preview_and_preserves_title() {
         &coord,
         &[OrgChangeRequest {
             meeting_id: id,
-            project_id: Some(Some(phoenix)),
+            project_id: FieldPatch::set(phoenix),
             meeting_type: Some("Daily Standup".into()),
             ..Default::default()
         }],
@@ -313,7 +313,7 @@ fn queued_meeting_is_blocked_from_move_and_active_journal_blocks_claim() {
         &coord,
         &[OrgChangeRequest {
             meeting_id: id,
-            project_id: Some(Some(phoenix)),
+            project_id: FieldPatch::set(phoenix),
             meeting_type: Some("Daily Standup".into()),
             ..Default::default()
         }],
@@ -399,7 +399,7 @@ fn undo_restores_independent_field_locks() {
         &coord,
         &[OrgChangeRequest {
             meeting_id: id,
-            project_id: Some(Some(phoenix)),
+            project_id: FieldPatch::set(phoenix),
             meeting_type: Some("Daily Standup".into()),
             ..Default::default()
         }],

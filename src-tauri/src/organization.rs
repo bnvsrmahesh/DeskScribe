@@ -198,16 +198,43 @@ impl OrgSuggestionProvider for StoredSuggestionProvider {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum FieldPatch<T> {
+    #[default]
+    Keep,
+    Clear,
+    Set { value: T },
+}
+
+impl<T> FieldPatch<T> {
+    pub fn keep() -> Self {
+        Self::Keep
+    }
+    pub fn clear() -> Self {
+        Self::Clear
+    }
+    pub fn set(value: T) -> Self {
+        Self::Set { value }
+    }
+    pub fn is_keep(&self) -> bool {
+        matches!(self, Self::Keep)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrgChangeRequest {
     pub meeting_id: i64,
-    pub project_id: Option<Option<i64>>,
+    #[serde(default)]
+    pub project_id: FieldPatch<i64>,
     pub title: Option<String>,
     pub meeting_type: Option<String>,
     pub audience: Option<Audience>,
-    pub topic: Option<Option<String>>,
+    #[serde(default)]
+    pub topic: FieldPatch<String>,
     pub target_root: Option<String>,
     pub expected_revision: Option<i64>,
+    #[serde(default)]
     pub neutral: bool,
 }
 
@@ -222,6 +249,10 @@ pub struct PlannedMoveItem {
     pub new_relative_path: String,
     pub old_layout_version: i64,
     pub project_id: Option<i64>,
+    #[serde(default)]
+    pub project_revision: Option<i64>,
+    #[serde(default)]
+    pub project_folder_key: Option<String>,
     pub assignment_source: String,
     pub title: String,
     pub meeting_type: String,
@@ -311,10 +342,46 @@ pub struct HistoricalPreviewItem {
     pub placement_revision: i64,
 }
 
+fn normalize_path_key(p: &Path) -> String {
+    let raw = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let s = raw.to_string_lossy().replace('/', "\\");
+    let stripped = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn same_normalized_path(a: &Path, b: &Path) -> bool {
+    normalize_path_key(a) == normalize_path_key(b)
+}
+
 fn is_cross_drive(src_root: &Path, dst_root: &Path) -> bool {
-    let s = src_root.to_string_lossy().to_ascii_lowercase();
-    let d = dst_root.to_string_lossy().to_ascii_lowercase();
-    s.trim_end_matches(['\\', '/']) != d.trim_end_matches(['\\', '/'])
+    !same_normalized_path(src_root, dst_root)
+}
+
+fn is_different_volume(src_root: &Path, dst_root: &Path) -> bool {
+    let a = normalize_path_key(src_root);
+    let b = normalize_path_key(dst_root);
+    let drive_a = a.get(0..2);
+    let drive_b = b.get(0..2);
+    drive_a != drive_b
+}
+
+fn inventories_match(a: &Path, b: &Path) -> Result<bool> {
+    let read_inv = |dir: &Path| -> Result<std::collections::BTreeMap<String, (u64, String)>> {
+        let mut map = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if !meta.is_file() || entry.file_type()?.is_symlink() {
+                bail!("Unexpected non-file entry in directory");
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let mut sha = Sha256::new();
+            std::io::copy(&mut fs::File::open(entry.path())?, &mut sha)?;
+            map.insert(name, (meta.len(), format!("{:x}", sha.finalize())));
+        }
+        Ok(map)
+    };
+    Ok(read_inv(a)? == read_inv(b)?)
 }
 
 fn ensure_only_managed_files(dir: &Path) -> Result<()> {
@@ -575,19 +642,25 @@ pub fn preview(
         let dst_root_path = valid_root(&PathBuf::from(&target_root_str))?;
 
         let next_pid = match req.project_id {
-            Some(p) => p,
-            None => cur_pid,
+            FieldPatch::Keep => cur_pid,
+            FieldPatch::Clear => None,
+            FieldPatch::Set { value } => Some(value),
         };
-        let project_folder_key: Option<String> = if let Some(pid) = next_pid {
+        let (project_revision, project_folder_key): (Option<i64>, Option<String>) = if let Some(pid) = next_pid {
             ensure_assignable_project(&conn, pid)?;
-            conn.query_row(
-                "SELECT folder_key FROM projects WHERE id = ?1",
-                [pid],
-                |r| r.get(0),
-            )
-            .optional()?
+            let row: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT revision, folder_key FROM projects WHERE id = ?1",
+                    [pid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some((rev, fk)) => (Some(rev), Some(fk)),
+                None => bail!(notice("Project not found.")),
+            }
         } else {
-            None
+            (None, None)
         };
 
         let next_title = req.title.clone().unwrap_or(cur_title);
@@ -596,8 +669,11 @@ pub fn preview(
             .clone()
             .unwrap_or_else(|| if cur_type.is_empty() { "General Meeting".into() } else { cur_type });
         let next_aud = req.audience.unwrap_or_else(|| Audience::parse(&cur_aud_raw));
-        let next_topic = req.topic.clone().flatten();
-        let next_source = if req.project_id.is_some() {
+        let next_topic = match &req.topic {
+            FieldPatch::Keep | FieldPatch::Clear => None,
+            FieldPatch::Set { value } => Some(value.clone()),
+        };
+        let next_source = if !req.project_id.is_keep() {
             if next_pid.is_some() {
                 "manual".to_string()
             } else {
@@ -647,6 +723,8 @@ pub fn preview(
             new_relative_path: new_rel,
             old_layout_version: old_layout,
             project_id: next_pid,
+            project_revision,
+            project_folder_key,
             assignment_source: next_source,
             title: next_title,
             meeting_type: next_type,
@@ -713,6 +791,40 @@ fn apply_single_item(
         notice("Meeting is busy and cannot be moved right now.")
     );
 
+    // Revalidate project existence, archive status, revision, and folder_key BEFORE any filesystem mutation.
+    if let Some(pid) = item.project_id {
+        let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
+        ensure_assignable_project(&conn, pid)?;
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT revision, folder_key FROM projects WHERE id = ?1",
+                [pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((cur_proj_rev, cur_folder_key)) = row else {
+            bail!(notice("Project was removed since preview. Generate a new preview before applying."));
+        };
+        if let Some(exp_proj_rev) = item.project_revision {
+            ensure!(
+                cur_proj_rev == exp_proj_rev,
+                notice("Project changed since preview. Generate a new preview before applying.")
+            );
+        }
+        if let Some(exp_fk) = &item.project_folder_key {
+            ensure!(
+                &cur_folder_key == exp_fk,
+                notice("Project folder destination changed since preview. Generate a new preview before applying.")
+            );
+        }
+    }
+
+    let src_root_norm = valid_root(&PathBuf::from(&cur_root))?;
+    let dst_root_norm = valid_root(&PathBuf::from(&item.target_root))?;
+    let same_root = same_normalized_path(&src_root_norm, &dst_root_norm);
+    let post_rev = cur_rev + 1;
+    let original_retained = item.cross_drive && !confirmed_original_removal;
+
     let next_title_locked = i64::from(!item.title.trim().is_empty());
     let prev_meta = json!({
         "root": cur_root,
@@ -734,17 +846,19 @@ fn apply_single_item(
         "layoutVersion": 1,
         "projectId": item.project_id,
         "assignmentSource": item.assignment_source,
-        "title": item.title,
+        "title": item.title.trim(),
         "meetingType": item.meeting_type,
         "audience": item.audience.as_str(),
         "projectLocked": 1,
         "titleLocked": next_title_locked,
         "typeLocked": 1,
         "audienceLocked": 1,
+        "postRevision": post_rev,
+        "originalRetained": original_retained,
     });
 
-    // Metadata-only update if physical path is unchanged.
-    if !item.cross_drive && cur_rel == item.new_relative_path {
+    // Metadata-only update if physical path (root AND relative folder) is unchanged.
+    if !item.cross_drive && same_root && cur_rel == item.new_relative_path {
         let mut conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
@@ -1044,10 +1158,16 @@ pub fn batch_apply_with_progress(
     // Reject overrides that modify previewed destination fields so metadata and physical path can never diverge.
     for item in &items {
         if let Some(ov) = override_map.get(&item.meeting_id) {
-            let changed = ov.project_id.is_some_and(|p| p != item.project_id)
+            let project_changed = match ov.project_id {
+                FieldPatch::Keep => false,
+                FieldPatch::Clear => item.project_id.is_some(),
+                FieldPatch::Set { value } => item.project_id != Some(value),
+            };
+            let topic_changed = !ov.topic.is_keep();
+            let changed = project_changed
                 || ov.meeting_type.as_ref().is_some_and(|m| m != &item.meeting_type)
                 || ov.audience.is_some_and(|a| a != item.audience)
-                || ov.topic.is_some()
+                || topic_changed
                 || ov.target_root.as_ref().is_some_and(|r| r != &item.target_root)
                 || ov.neutral;
             ensure!(
@@ -1149,7 +1269,7 @@ pub fn undo(
     let next_val: Value = serde_json::from_str(&next_raw)?;
     let old_rel = prev["folder"].as_str().unwrap_or("").to_string();
     let new_rel = next_val["folder"].as_str().unwrap_or("").to_string();
-    let _next_raw = next_raw;
+    let next_root = next_val["root"].as_str().unwrap_or("").to_string();
     let st = {
         let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
         let latest_id: i64 = conn.query_row(
@@ -1172,6 +1292,39 @@ pub fn undo(
         notice("Meeting is busy and cannot undo folder move right now.")
     );
     ensure!(cur_rel == new_rel, notice("Meeting folder changed since this operation."));
+    if !next_root.is_empty() {
+        ensure!(
+            same_normalized_path(&PathBuf::from(&cur_root), &PathBuf::from(&next_root)),
+            notice("Meeting root changed since this operation.")
+        );
+    }
+
+    // Guard against overwriting any manual edit (title, project, type, audience, or locks) made after this op.
+    if let Some(expected_post_rev) = next_val["postRevision"].as_i64() {
+        ensure!(
+            cur_rev == expected_post_rev,
+            notice("Meeting was edited after this organization change; undo was blocked to preserve your newer edits.")
+        );
+    }
+    let expected_next_title = next_val["title"].as_str().unwrap_or("");
+    let expected_next_pid = next_val["projectId"].as_i64();
+    let expected_next_type = next_val["meetingType"].as_str().unwrap_or("");
+    let expected_next_aud = next_val["audience"].as_str().unwrap_or("Unknown");
+    let expected_p_lock = next_val["projectLocked"].as_i64().unwrap_or(st.project_locked);
+    let expected_t_lock = next_val["titleLocked"].as_i64().unwrap_or(st.title_locked);
+    let expected_ty_lock = next_val["typeLocked"].as_i64().unwrap_or(st.type_locked);
+    let expected_a_lock = next_val["audienceLocked"].as_i64().unwrap_or(st.audience_locked);
+    ensure!(
+        st.title == expected_next_title
+            && st.primary_project_id == expected_next_pid
+            && st.meeting_type == expected_next_type
+            && st.audience == expected_next_aud
+            && st.project_locked == expected_p_lock
+            && st.title_locked == expected_t_lock
+            && st.type_locked == expected_ty_lock
+            && st.audience_locked == expected_a_lock,
+        notice("Meeting was edited after this organization change; undo was blocked to preserve your newer edits.")
+    );
 
     let prev_root = prev["root"].as_str().unwrap_or(&cur_root).to_string();
     let prev_layout = prev["layoutVersion"].as_i64().unwrap_or(0);
@@ -1184,40 +1337,113 @@ pub fn undo(
     let prev_t_lock = prev["titleLocked"].as_i64().unwrap_or(0);
     let prev_ty_lock = prev["typeLocked"].as_i64().unwrap_or(0);
     let prev_a_lock = prev["audienceLocked"].as_i64().unwrap_or(0);
+    let original_retained = next_val["originalRetained"].as_bool().unwrap_or(false);
+
+    let src_dir = db.dir(meeting_id)?;
+    let src_root_path = valid_root(&PathBuf::from(&cur_root))?;
+    let dst_root = valid_root(&PathBuf::from(&prev_root))?;
+    let (seg1, seg2) = old_rel
+        .split_once('/')
+        .ok_or_else(|| notice("Invalid previous folder path."))?;
+    let dst_parent = dst_root.join(seg1);
+    let dst_dir = dst_parent.join(seg2);
+    let paths_differ = !same_normalized_path(&src_dir, &dst_dir);
 
     let op_id = next_op_id("undo");
     let now_iso = Utc::now().to_rfc3339();
+    let fault = coordinator.take_fault();
+    let mut journal_written = false;
+    let mut remove_src_after_commit = false;
 
-    if old_rel != new_rel {
-        let src_dir = db.dir(meeting_id)?;
-        let dst_root = valid_root(&PathBuf::from(&prev_root))?;
-        let (seg1, seg2) = old_rel
-            .split_once('/')
-            .ok_or_else(|| notice("Invalid previous folder path."))?;
-        let dst_parent = dst_root.join(seg1);
-        let dst_dir = dst_parent.join(seg2);
+    if paths_differ {
+        ensure!(
+            src_dir.is_dir() && verify_dir_metadata_id(&src_dir, meeting_id)?,
+            notice("Current meeting folder is missing or invalid; cannot undo safely.")
+        );
 
-        {
-            let mut conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "INSERT INTO movement_journal(
-                    operation_id, meeting_id, expected_revision, root, old_relative_path,
-                    new_relative_path, prev_meta_json, next_meta_json, phase, created_at, updated_at
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'prepared', ?9, ?9)",
-                params![op_id, meeting_id, cur_rev, cur_root, new_rel, old_rel, _next_raw, prev_raw, now_iso],
-            )?;
-            tx.commit()?;
-        }
+        let dst_exists = dst_dir.try_exists()?;
+        if dst_exists {
+            if original_retained
+                && verify_dir_metadata_id(&dst_dir, meeting_id)?
+                && inventories_match(&src_dir, &dst_dir)?
+            {
+                // Original copy in previous root was retained and verified intact; restore DB pointer safely.
+            } else {
+                bail!(notice("Destination folder already exists; cannot undo move safely."));
+            }
+        } else {
+            if dst_parent.try_exists()? {
+                ensure!(
+                    !check_case_insensitive_collision(&dst_parent, seg2)?,
+                    notice("Destination folder already exists; cannot undo move safely.")
+                );
+            }
+            ensure_only_managed_files(&src_dir)?;
 
-        fs::create_dir_all(&dst_parent)?;
-        if let Err(err) = move_dir_same_volume(&src_dir, &dst_dir) {
-            let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
-            let _ = conn.execute(
-                "UPDATE movement_journal SET phase = 'rolled_back', updated_at = ?1 WHERE operation_id = ?2",
-                params![Utc::now().to_rfc3339(), op_id],
+            {
+                let mut conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "INSERT INTO movement_journal(
+                        operation_id, meeting_id, expected_revision, root, old_relative_path,
+                        new_relative_path, prev_meta_json, next_meta_json, phase, created_at, updated_at
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'prepared', ?9, ?9)",
+                    params![op_id, meeting_id, cur_rev, cur_root, new_rel, old_rel, next_raw, prev_raw, now_iso],
+                )?;
+                tx.commit()?;
+            }
+            journal_written = true;
+
+            if fault == MoveFault::BeforeMove {
+                let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
+                conn.execute(
+                    "UPDATE movement_journal SET phase = 'rolled_back', updated_at = ?1 WHERE operation_id = ?2",
+                    params![Utc::now().to_rfc3339(), op_id],
+                )?;
+                bail!("Simulated pre-move undo failure.");
+            }
+
+            let diff_vol = is_different_volume(&src_root_path, &dst_root);
+            let fs_res = if diff_vol {
+                copy_and_verify_cross_drive(
+                    &src_dir,
+                    &dst_root,
+                    &dst_dir,
+                    &op_id,
+                    meeting_id,
+                    fault == MoveFault::CrossDriveChecksumMismatch,
+                )
+            } else {
+                fs::create_dir_all(&dst_parent)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|_| move_dir_same_volume(&src_dir, &dst_dir))
+            };
+
+            if let Err(err) = fs_res {
+                let conn = db.db.lock().map_err(|_| anyhow::anyhow!("DB poisoned"))?;
+                let _ = conn.execute(
+                    "UPDATE movement_journal SET phase = 'rolled_back', updated_at = ?1 WHERE operation_id = ?2",
+                    params![Utc::now().to_rfc3339(), op_id],
+                );
+                return Err(err);
+            }
+
+            if fault == MoveFault::AfterMoveBeforeCommit {
+                bail!("Simulated crash after undo move before DB commit.");
+            }
+
+            verify_no_reparse_or_escape(&dst_root, &dst_dir)?;
+            ensure!(
+                dst_dir.is_dir() && verify_dir_metadata_id(&dst_dir, meeting_id)?,
+                notice("Restored meeting folder verification failed.")
             );
-            return Err(err);
+            if diff_vol {
+                ensure!(
+                    inventories_match(&src_dir, &dst_dir)?,
+                    notice("Restored cross-volume copy inventory mismatch.")
+                );
+                remove_src_after_commit = true;
+            }
         }
     }
 
@@ -1254,7 +1480,7 @@ pub fn undo(
             "UPDATE organization_history SET undone_at = ?1 WHERE id = ?2",
             params![now_iso, history_id],
         )?;
-        if old_rel != new_rel {
+        if journal_written {
             tx.execute(
                 "UPDATE movement_journal SET phase = 'committed', updated_at = ?1 WHERE operation_id = ?2",
                 params![now_iso, op_id],
@@ -1268,6 +1494,10 @@ pub fn undo(
         tx.commit()?;
         rev
     };
+
+    if remove_src_after_commit {
+        let _ = remove_verified_managed_dir(&src_dir, &dst_dir, meeting_id);
+    }
 
     db.bump();
     Ok(MoveOutcome {
@@ -1684,7 +1914,7 @@ pub fn project_rename_move_preview(
             .into_iter()
             .map(|meeting_id| OrgChangeRequest {
                 meeting_id,
-                project_id: Some(Some(project_id)),
+                project_id: FieldPatch::set(project_id),
                 ..Default::default()
             })
             .collect()
@@ -1741,7 +1971,7 @@ mod tests {
             &coord,
             &[OrgChangeRequest {
                 meeting_id: m1,
-                project_id: Some(Some(proj_a)),
+                project_id: FieldPatch::set(proj_a),
                 meeting_type: Some("Daily Standup".into()),
                 audience: Some(Audience::External),
                 ..Default::default()
@@ -1760,7 +1990,7 @@ mod tests {
             &coord,
             &[OrgChangeRequest {
                 meeting_id: m1,
-                project_id: Some(Some(proj_a)),
+                project_id: FieldPatch::set(proj_a),
                 meeting_type: Some("Daily Standup".into()),
                 audience: Some(Audience::External),
                 ..Default::default()
@@ -1795,7 +2025,7 @@ mod tests {
             &coord,
             &[OrgChangeRequest {
                 meeting_id: m1,
-                project_id: Some(Some(proj_a)),
+                project_id: FieldPatch::set(proj_a),
                 ..Default::default()
             }],
             1000,
@@ -1821,7 +2051,7 @@ mod tests {
             &coord,
             &[OrgChangeRequest {
                 meeting_id: m1,
-                project_id: Some(Some(proj_a)),
+                project_id: FieldPatch::set(proj_a),
                 ..Default::default()
             }],
             2000,
@@ -1839,7 +2069,7 @@ mod tests {
             &coord,
             &[OrgChangeRequest {
                 meeting_id: m1,
-                project_id: Some(Some(proj_a)),
+                project_id: FieldPatch::set(proj_a),
                 ..Default::default()
             }],
             2100,
@@ -1870,7 +2100,7 @@ mod tests {
             &coord,
             &[OrgChangeRequest {
                 meeting_id: m1,
-                project_id: Some(Some(proj_a)),
+                project_id: FieldPatch::set(proj_a),
                 meeting_type: Some("Daily Standup".into()),
                 audience: Some(Audience::External),
                 ..Default::default()
@@ -1888,7 +2118,7 @@ mod tests {
             &coord,
             &[OrgChangeRequest {
                 meeting_id: m1,
-                project_id: Some(Some(proj_b)),
+                project_id: FieldPatch::set(proj_b),
                 meeting_type: Some("Design Review".into()),
                 audience: Some(Audience::Internal),
                 ..Default::default()
@@ -1909,7 +2139,7 @@ mod tests {
             &coord,
             &[OrgChangeRequest {
                 meeting_id: m1,
-                project_id: Some(Some(proj_c)),
+                project_id: FieldPatch::set(proj_c),
                 meeting_type: Some("Architecture Review".into()),
                 audience: Some(Audience::External),
                 ..Default::default()
@@ -1949,7 +2179,7 @@ mod tests {
             &coord2,
             &[OrgChangeRequest {
                 meeting_id: m1,
-                project_id: Some(Some(proj_a)),
+                project_id: FieldPatch::set(proj_a),
                 meeting_type: Some("Daily Standup".into()),
                 audience: Some(Audience::External),
                 ..Default::default()

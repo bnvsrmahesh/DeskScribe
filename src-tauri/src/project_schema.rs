@@ -357,6 +357,14 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
         None => None,
     };
     if stored_version == Some(CURRENT_SCHEMA_VERSION) && has_all_expected_tables(db)? {
+        // Idempotent privacy cleanup: purge orphaned resolved movement_journal rows whose
+        // meeting was previously deleted, while preserving any unresolved recovery rows.
+        db.execute(
+            "DELETE FROM movement_journal
+             WHERE phase IN ('committed', 'rolled_back')
+               AND meeting_id NOT IN (SELECT id FROM meetings)",
+            [],
+        )?;
         return Ok(());
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

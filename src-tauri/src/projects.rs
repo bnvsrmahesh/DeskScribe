@@ -625,6 +625,18 @@ pub(crate) fn archive_project(db: &mut Connection, id: i64) -> Result<bool> {
     if archived_at.is_some() {
         return Ok(false);
     }
+    let active_moves: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM movement_journal
+         WHERE phase IN ('prepared','moved','quarantined')
+           AND (json_extract(next_meta_json, '$.projectId') = ?1
+                OR json_extract(prev_meta_json, '$.projectId') = ?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        active_moves == 0,
+        "Cannot archive project while an active or quarantined folder move references it."
+    );
     let now = Utc::now().to_rfc3339();
     tx.execute(
         "UPDATE projects SET archived_at = ?1, revision = revision + 1, updated_at = ?1 WHERE id = ?2",
