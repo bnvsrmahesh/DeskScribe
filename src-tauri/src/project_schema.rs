@@ -4,7 +4,19 @@ use serde::{Deserialize, Serialize};
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 1;
 const SCHEMA_VERSION_KEY: &str = "project_schema_version";
-const EXPECTED_TABLE_COUNT: i64 = 11;
+const EXPECTED_TABLES: &[&str] = &[
+    "projects",
+    "project_terms",
+    "meeting_organization",
+    "meeting_project_links",
+    "classification_results",
+    "confirmed_examples",
+    "meeting_vectors",
+    "project_vectors",
+    "organization_jobs",
+    "movement_journal",
+    "organization_history",
+];
 
 const SCHEMA_DDL: &str = "
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -153,7 +165,7 @@ CREATE INDEX IF NOT EXISTS idx_org_history_batch ON organization_history(batch_i
 ";
 
 const BACKFILL_SQL: &str = "
-INSERT OR IGNORE INTO meeting_organization (
+INSERT INTO meeting_organization (
     meeting_id,
     primary_project_id,
     assignment_source,
@@ -220,6 +232,7 @@ impl Audience {
 fn fold_fullwidth_ascii(input: &str) -> String {
     input
         .chars()
+        .filter(|c| !matches!(c, '\u{200B}'..='\u{200F}' | '\u{FEFF}'))
         .map(|c| match c {
             '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
             '\u{3000}' => ' ',
@@ -228,12 +241,17 @@ fn fold_fullwidth_ascii(input: &str) -> String {
         .collect()
 }
 
-pub fn normalize_project_key(name: &str) -> String {
-    fold_fullwidth_ascii(name)
+fn normalize_folded(folded: &str) -> String {
+    folded
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+pub fn normalize_project_key(name: &str) -> String {
+    let folded = fold_fullwidth_ascii(name);
+    normalize_folded(&folded)
 }
 
 pub fn validate_project_name(name: &str) -> Result<()> {
@@ -246,12 +264,11 @@ pub fn validate_project_name(name: &str) -> Result<()> {
         !folded.chars().any(|c| matches!(c, '/' | '\\')),
         "Project name cannot contain path separators."
     );
-    let normalized = folded
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+    let normalized = normalize_folded(&folded);
     ensure!(!normalized.is_empty(), "Project name cannot be empty.");
+    if matches!(normalized.as_str(), "." | "..") {
+        bail!("Project name cannot be '.' or '..'.");
+    }
     if normalized == "unfiled" {
         bail!("Project name 'Unfiled' is reserved.");
     }
@@ -290,16 +307,15 @@ pub fn validate_project_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_current(db: &Connection) -> Result<bool> {
+fn read_schema_version(db: &Connection) -> Result<Option<String>> {
     let has_meta: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta')",
         [],
         |r| r.get(0),
     )?;
     if !has_meta {
-        return Ok(false);
+        return Ok(None);
     }
-    let expected = CURRENT_SCHEMA_VERSION.to_string();
     let version: Option<String> = db
         .query_row(
             "SELECT value FROM schema_meta WHERE key = ?1",
@@ -307,19 +323,15 @@ fn is_current(db: &Connection) -> Result<bool> {
             |r| r.get(0),
         )
         .optional()?;
-    if version.as_deref() != Some(expected.as_str()) {
-        return Ok(false);
-    }
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN (
-            'projects','project_terms','meeting_organization','meeting_project_links',
-            'classification_results','confirmed_examples','meeting_vectors',
-            'project_vectors','organization_jobs','movement_journal','organization_history'
-        )",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(count == EXPECTED_TABLE_COUNT)
+    Ok(version)
+}
+
+fn has_all_expected_tables(db: &Connection) -> Result<bool> {
+    let mut stmt = db.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+    let existing: std::collections::HashSet<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(EXPECTED_TABLES.iter().all(|name| existing.contains(*name)))
 }
 
 pub fn migrate(db: &mut Connection) -> Result<()> {
@@ -328,19 +340,37 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
         fk_enabled == 1,
         "PRAGMA foreign_keys must be enabled before project schema migration."
     );
-    if is_current(db)? {
+    let stored_version = match read_schema_version(db)? {
+        Some(raw) => {
+            let parsed = raw.parse::<i64>().map_err(|_| {
+                anyhow::anyhow!(
+                    "Unsupported project schema version {raw}; expected <= {CURRENT_SCHEMA_VERSION}."
+                )
+            })?;
+            if parsed > CURRENT_SCHEMA_VERSION {
+                bail!(
+                    "Unsupported project schema version {raw}; expected <= {CURRENT_SCHEMA_VERSION}."
+                );
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    if stored_version == Some(CURRENT_SCHEMA_VERSION) && has_all_expected_tables(db)? {
         return Ok(());
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA_DDL)?;
     tx.execute_batch(BACKFILL_SQL)?;
-    let version = CURRENT_SCHEMA_VERSION.to_string();
-    tx.execute(
-        "INSERT INTO schema_meta(key, value) VALUES(?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value
-         WHERE value != excluded.value",
-        [SCHEMA_VERSION_KEY, version.as_str()],
-    )?;
+    if stored_version != Some(CURRENT_SCHEMA_VERSION) {
+        let version = CURRENT_SCHEMA_VERSION.to_string();
+        tx.execute(
+            "INSERT INTO schema_meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE value != excluded.value",
+            [SCHEMA_VERSION_KEY, version.as_str()],
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -372,6 +402,7 @@ mod tests {
         assert_eq!(normalize_project_key("  Alpha\t\nBeta  "), "alpha beta");
         assert_eq!(normalize_project_key("ＡＬＰＨＡ\u{3000}Project"), "alpha project");
         assert_eq!(normalize_project_key("  Ｕｎｆｉｌｅｄ  "), "unfiled");
+        assert_eq!(normalize_project_key("un\u{200B}filed"), "unfiled");
         assert_eq!(normalize_project_key("   \u{00A0}\t "), "");
     }
 
@@ -383,10 +414,14 @@ mod tests {
         for invalid in [
             "",
             "   ",
+            ".",
+            "..",
+            " .. ",
             "Unfiled",
             "unfiled",
             "  UNFILED  ",
             "Ｕｎｆｉｌｅｄ",
+            "un\u{200B}filed",
             "a/b",
             "a\\b",
             "a／b",
@@ -434,18 +469,7 @@ mod tests {
 
         migrate(&mut conn).unwrap();
         let changes_before = conn.total_changes();
-        let table_count: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN (
-                    'projects','project_terms','meeting_organization','meeting_project_links',
-                    'classification_results','confirmed_examples','meeting_vectors',
-                    'project_vectors','organization_jobs','movement_journal','organization_history'
-                )",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(table_count, 11);
+        assert!(has_all_expected_tables(&conn).unwrap());
 
         let version: String = conn
             .query_row(
@@ -480,5 +504,35 @@ mod tests {
             changes_before,
             "second migrate() call must perform zero writes"
         );
+    }
+
+    #[test]
+    fn migrate_rejects_newer_or_unparseable_schema_version_without_downgrading() {
+        for raw in ["2", "abc"] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES(?1, ?2)",
+                [SCHEMA_VERSION_KEY, raw],
+            )
+            .unwrap();
+            let err = migrate(&mut conn).unwrap_err();
+            assert!(
+                err.to_string().contains("Unsupported project schema version"),
+                "expected unsupported version error for {raw:?}, got: {err}"
+            );
+            let stored: String = conn
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = ?1",
+                    [SCHEMA_VERSION_KEY],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, raw, "schema_meta must remain untouched for {raw:?}");
+        }
     }
 }
